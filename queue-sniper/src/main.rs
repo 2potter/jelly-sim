@@ -70,7 +70,8 @@ impl App {
         let (tx, rx) = channel();
         let mut logs = VecDeque::new();
         logs.push_back(stamp("ready. paste token + queue channel id, hit START."));
-        Self {
+        #[allow(unused_mut)]
+        let mut app = Self {
             cfg,
             rt,
             task: None,
@@ -81,6 +82,41 @@ impl App {
             status_text: "idle".into(),
             show_token: false,
             clicks: 0,
+        };
+        #[cfg(feature = "demo")]
+        app.demo();
+        app
+    }
+
+    /// Screenshot-only: `cargo run --features demo` with MCTS_DEMO=watching|clicked.
+    /// Never part of the release exe.
+    #[cfg(feature = "demo")]
+    fn demo(&mut self) {
+        let mode = std::env::var("MCTS_DEMO").unwrap_or_default();
+        if mode.is_empty() {
+            return;
+        }
+        self.cfg.token = "x".repeat(72);
+        self.cfg.channels = "https://discord.com/channels/1000000000000000000/1100000000000000000".into();
+        self.logs.clear();
+        self.task = Some(self.rt.spawn(std::future::pending::<()>()));
+        self.status = Status::Watching;
+        self.status_text = "watching".into();
+        let mut lines = vec![
+            "logged in as steve",
+            "watching #sword-queue",
+            "gateway ready, armed on 1 channel",
+        ];
+        if mode == "clicked" {
+            lines.extend([
+                "CLICKED \"Join Queue\" in #sword-queue - 61 ms",
+                "bot accepted the click",
+                "> You have joined the queue. Position: 1",
+            ]);
+            self.clicks = 1;
+        }
+        for l in lines {
+            self.push(l);
         }
     }
 
@@ -186,7 +222,8 @@ impl eframe::App for App {
             ui.add_enabled_ui(!running, |ui| {
                 caption(ui, "DISCORD TOKEN");
                 ui.horizontal(|ui| {
-                    let w = ui.available_width() - 34.0;
+                    let bw = 40.0;
+                    let w = ui.available_width() - bw - ui.spacing().item_spacing.x;
                     ui.add_sized(
                         [w, 24.0],
                         TextEdit::singleline(&mut self.cfg.token)
@@ -194,7 +231,7 @@ impl eframe::App for App {
                             .hint_text("paste token"),
                     );
                     let eye = if self.show_token { "hide" } else { "show" };
-                    if ui.add_sized([30.0, 24.0], egui::Button::new(RichText::new(eye).size(10.0))).clicked() {
+                    if ui.add_sized([bw, 24.0], egui::Button::new(RichText::new(eye).size(10.0))).clicked() {
                         self.show_token = !self.show_token;
                     }
                 });
