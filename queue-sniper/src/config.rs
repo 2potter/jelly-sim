@@ -33,6 +33,14 @@ pub struct Config {
     pub retry_s: u64,
     pub beep: bool,
     pub on_top: bool,
+    /// serve the phone panel on the local network
+    pub phone_web: bool,
+    pub web_port: u16,
+    /// secret in the phone link / QR code
+    pub web_key: String,
+    /// push notification to the phone (ntfy) when joined
+    pub push: bool,
+    pub ntfy_topic: String,
 }
 
 impl Default for Config {
@@ -47,6 +55,11 @@ impl Default for Config {
             retry_s: 3,
             beep: true,
             on_top: false,
+            phone_web: false,
+            web_port: 7777,
+            web_key: String::new(),
+            push: false,
+            ntfy_topic: String::new(),
         }
     }
 }
@@ -64,6 +77,15 @@ impl Config {
         if !c.channels.is_empty() {
             let old = std::mem::take(&mut c.channels);
             c.add_channels(&old);
+        }
+        if c.web_key.len() < 12 {
+            c.web_key = crate::notify::random_id(16);
+        }
+        if c.ntfy_topic.is_empty() {
+            c.ntfy_topic = format!("mcts-{}", crate::notify::random_id(14));
+        }
+        if c.web_port == 0 {
+            c.web_port = 7777;
         }
         c
     }

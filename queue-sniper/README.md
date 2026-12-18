@@ -28,6 +28,15 @@ When a message or edit in that channel has an enabled button whose label contain
 
 **Retry until you're in.** If the queue is open when you press START, it clicks right away. While the queue message shows it full (e.g. `Queue (20/20)`), it doesn't click at all, so you don't get a pile of "The queue is full" messages. The row shows *full · waiting*, and it clicks the instant an update shows a free spot. If the bot still answers "queue is full", it waits for the next update instead of clicking again. If it can't read the count, it falls back to clicking every *Retry s* seconds. It stops as soon as you're in, which it detects in two ways: your name appears in the queue list in the bot's message, or the bot replies "joined" / "already in". The row then shows **IN QUEUE** and it beeps. It won't rejoin after your test or after `/leave`. It only re-arms when the Join button disappears (queue closed) and comes back. If you're already in the queue when you press START, it doesn't click.
 
+## Phone
+
+Press **phone** at the top of the app.
+
+- **Phone panel (same Wi-Fi):** tick it and scan the QR code with your phone camera. You get the status, channel list (tap a channel to switch it on/off), START/STOP and the live log. Use *Share → Add to Home Screen* to open it like an app. The first time, Windows asks to allow the app on the network: allow it for **private networks**. The link has a secret key in it; without the key the page is blocked. Your token is never sent to the phone.
+- **Notify my phone when it joins:** install the free **ntfy** app (App Store / Play Store), tap **+**, subscribe to the topic shown in the app, and press *send test notification*. You get a push notification the moment you're in a queue, and one if the sniper stops because of an error, such as an expired token. This works anywhere, even on mobile data.
+
+A channel you've joined turns **red** in the list on the PC and on the phone.
+
 ## Why it's fast
 
 - Written in Rust with a native egui window. It uses almost no CPU while idle because it only redraws when something happens.

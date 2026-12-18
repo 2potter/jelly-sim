@@ -2,6 +2,8 @@
 
 mod config;
 mod discord;
+mod notify;
+mod web;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -22,6 +24,7 @@ const FIELD: Color32 = Color32::from_rgb(14, 14, 14);
 const LINE: Color32 = Color32::from_rgb(42, 42, 42);
 const DIM: Color32 = Color32::from_rgb(120, 120, 120);
 const FG: Color32 = Color32::from_rgb(235, 235, 235);
+const RED: Color32 = Color32::from_rgb(255, 59, 59);
 
 fn main() -> eframe::Result {
     #[allow(deprecated)]
@@ -72,6 +75,14 @@ struct App {
     /// per-channel runtime info
     chan_rt: HashMap<u64, ChanRt>,
     add_text: String,
+    /// showing the PHONE page instead of the main page
+    phone_page: bool,
+    /// phone panel server
+    web_task: Option<tokio::task::JoinHandle<()>>,
+    web_snap: Arc<Mutex<web::Snap>>,
+    cmd_tx: Sender<web::Cmd>,
+    cmd_rx: Receiver<web::Cmd>,
+    web_url: String,
 }
 
 impl App {
@@ -82,6 +93,7 @@ impl App {
             .build()
             .expect("tokio runtime");
         let (tx, rx) = channel();
+        let (cmd_tx, cmd_rx) = channel();
         let mut logs = VecDeque::new();
         logs.push_back(stamp("ready. paste token + queue channel id, hit START."));
         #[allow(unused_mut)]
@@ -99,6 +111,12 @@ impl App {
             enabled: Arc::new(Mutex::new(HashSet::new())),
             chan_rt: HashMap::new(),
             add_text: String::new(),
+            phone_page: false,
+            web_task: None,
+            web_snap: Arc::new(Mutex::new(web::Snap::default())),
+            cmd_tx,
+            cmd_rx,
+            web_url: String::new(),
         };
         #[cfg(feature = "demo")]
         app.demo();
@@ -131,7 +149,10 @@ impl App {
             "found 4/4 channels",
             "gateway ready, armed on 3 channels",
         ];
-        if mode == "clicked" {
+        if mode.contains("phone") {
+            self.phone_page = true;
+        }
+        if mode.contains("clicked") {
             lines.extend([
                 "queue full in #waitlist-eu, waiting for a free spot",
                 "queue full in #waitlist-na, waiting for a free spot",
@@ -180,6 +201,7 @@ impl App {
             poll_ms: self.cfg.poll_ms,
             retry_s: self.cfg.retry_s,
             beep: self.cfg.beep,
+            ntfy_topic: if self.cfg.push { self.cfg.ntfy_topic.clone() } else { String::new() },
         };
         let ui = discord::Ui { tx: self.tx.clone(), ctx: ctx.clone() };
         // New run: forget old per-channel results.
@@ -234,7 +256,7 @@ impl App {
 
         let row_h = 20.0;
         let mut remove = None;
-        let mut toggled = false;
+        let mut toggled: Option<(u64, bool)> = None;
         egui::Frame::new()
             .fill(FIELD)
             .stroke(Stroke::new(1.0, LINE))
@@ -261,12 +283,15 @@ impl App {
                             let vis = rt.visible;
                             ui.horizontal(|ui| {
                                 let name = if c.name.is_empty() { c.id.to_string() } else { format!("#{}", c.name) };
-                                let col = if !c.on { DIM } else if vis == Some(false) { Color32::from_gray(150) } else { FG };
+                                let col = if rt.joined { RED } else if !c.on { DIM } else if vis == Some(false) { Color32::from_gray(150) } else { FG };
                                 let name = if vis == Some(false) { format!("{name}  (no access)") } else { name };
-                                if ui.checkbox(&mut c.on, RichText::new(name).size(11.5).color(col)).changed() {
-                                    toggled = true;
-                                    let mut set = self.enabled.lock().unwrap();
-                                    if c.on { set.insert(c.id.to_string()); } else { set.remove(&c.id.to_string()); }
+                                let mut on = c.on;
+                                let mut text = RichText::new(name).size(11.5).color(col);
+                                if rt.joined {
+                                    text = text.strong();
+                                }
+                                if ui.checkbox(&mut on, text).changed() {
+                                    toggled = Some((c.id, on));
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let x = ui.add_enabled(
@@ -277,7 +302,7 @@ impl App {
                                         remove = Some(i);
                                     }
                                     if rt.joined {
-                                        ui.label(RichText::new("IN QUEUE").size(10.0).strong().color(Color32::WHITE));
+                                        ui.label(RichText::new("IN QUEUE").size(10.0).strong().color(RED));
                                     } else if rt.waiting {
                                         ui.label(RichText::new("full · waiting").size(10.0).color(DIM));
                                     } else if rt.tries > 0 {
@@ -292,12 +317,152 @@ impl App {
             self.cfg.chans.remove(i);
             self.cfg.save();
         }
-        if toggled {
-            self.cfg.save();
-            if running {
-                let n = self.enabled.lock().unwrap().len();
-                self.push(&format!("armed on {n} channel{}", if n == 1 { "" } else { "s" }));
+        if let Some((id, on)) = toggled {
+            self.set_chan_on(id, on);
+        }
+    }
+
+    /// Switch a channel on/off (from the PC list or the phone), live if running.
+    fn set_chan_on(&mut self, id: u64, on: bool) {
+        let Some(c) = self.cfg.chans.iter_mut().find(|c| c.id == id) else { return };
+        c.on = on;
+        {
+            let mut set = self.enabled.lock().unwrap();
+            if on { set.insert(id.to_string()); } else { set.remove(&id.to_string()); }
+        }
+        self.cfg.save();
+        if self.running() {
+            let n = self.enabled.lock().unwrap().len();
+            self.push(&format!("armed on {n} channel{}", if n == 1 { "" } else { "s" }));
+        }
+    }
+
+    fn start_web(&mut self, ctx: &egui::Context) {
+        if self.web_task.is_some() {
+            return;
+        }
+        let port = self.cfg.web_port;
+        let ip = web::lan_ip().map(|i| i.to_string()).unwrap_or_else(|| "this-pc-ip".into());
+        self.web_url = format!("http://{ip}:{port}/?k={}", self.cfg.web_key);
+        let w = Arc::new(web::Web {
+            snap: self.web_snap.clone(),
+            cmd: self.cmd_tx.clone(),
+            ctx: ctx.clone(),
+            key: self.cfg.web_key.clone(),
+        });
+        let ui = discord::Ui { tx: self.tx.clone(), ctx: ctx.clone() };
+        self.web_task = Some(self.rt.spawn(async move {
+            if let Err(e) = web::serve(port, w).await {
+                let _ = ui.tx.send(Ev::Log(format!("phone panel failed: {e}")));
+                ui.ctx.request_repaint();
             }
+        }));
+    }
+
+    fn stop_web(&mut self) {
+        if let Some(t) = self.web_task.take() {
+            t.abort();
+        }
+    }
+
+    fn snapshot(&self) -> web::Snap {
+        web::Snap {
+            status: match self.status {
+                Status::Off => "off",
+                Status::Connecting => "connecting",
+                Status::Watching => "watching",
+                Status::Error => "error",
+            }
+            .into(),
+            status_text: self.status_text.clone(),
+            running: self.running(),
+            clicks: self.clicks,
+            chans: self
+                .cfg
+                .chans
+                .iter()
+                .map(|c| {
+                    let rt = self.chan_rt.get(&c.id).copied().unwrap_or_default();
+                    web::SnapChan {
+                        id: c.id.to_string(),
+                        name: c.name.clone(),
+                        on: c.on,
+                        joined: rt.joined,
+                        waiting: rt.waiting,
+                        tries: rt.tries,
+                        no_access: rt.visible == Some(false),
+                    }
+                })
+                .collect(),
+            logs: self.logs.iter().rev().take(150).rev().cloned().collect(),
+        }
+    }
+
+    /// The PHONE page: phone panel (QR) + push notifications.
+    fn phone_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // -- phone panel
+        let mut web_on = self.cfg.phone_web;
+        if ui.checkbox(&mut web_on, RichText::new("phone panel (same Wi-Fi)").size(12.0)).changed() {
+            self.cfg.phone_web = web_on;
+            self.cfg.save();
+            if web_on { self.start_web(ctx) } else { self.stop_web() }
+        }
+        if self.cfg.phone_web {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                qr(ui, &self.web_url, 118.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("scan with your phone camera").size(10.5).color(FG));
+                    ui.label(RichText::new("then Share > Add to Home Screen").size(10.0).color(DIM));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("first time on PC: allow the Windows firewall popup (private networks)").size(10.0).color(DIM));
+                    ui.add_space(4.0);
+                    if ui.button(RichText::new("copy link").size(10.5)).clicked() {
+                        ctx.copy_text(self.web_url.clone());
+                        self.push("phone link copied.");
+                    }
+                });
+            });
+            ui.label(RichText::new(&self.web_url).monospace().size(9.0).color(DIM));
+        }
+        ui.add_space(8.0);
+        thin_line(ui);
+        ui.add_space(8.0);
+
+        // -- push notifications
+        if ui.checkbox(&mut self.cfg.push, RichText::new("notify my phone when it joins").size(12.0)).changed() {
+            self.cfg.save();
+            if self.running() {
+                self.push("restart (STOP / START) to apply notifications.");
+            }
+        }
+        ui.add_space(2.0);
+        ui.label(RichText::new("1. install the free \"ntfy\" app (App Store / Play Store)").size(10.5).color(FG));
+        ui.label(RichText::new("2. tap + and subscribe to this topic:").size(10.5).color(FG));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&self.cfg.ntfy_topic).monospace().size(12.0).color(Color32::WHITE));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(RichText::new("copy").size(10.5)).clicked() {
+                    ctx.copy_text(self.cfg.ntfy_topic.clone());
+                    self.push("topic copied.");
+                }
+            });
+        });
+        ui.label(RichText::new("3. keep it secret: anyone with the topic sees your alerts").size(10.0).color(DIM));
+        ui.add_space(6.0);
+        let test = egui::Button::new(RichText::new("send test notification").size(11.5));
+        if ui.add_sized([ui.available_width(), 26.0], test).clicked() {
+            let topic = self.cfg.ntfy_topic.clone();
+            let ui_tx = discord::Ui { tx: self.tx.clone(), ctx: ctx.clone() };
+            self.push("sending test notification...");
+            self.rt.spawn(async move {
+                let r = notify::send(&topic, "MCTiers Sniper", "Test: notifications work.", 4, "bell").await;
+                let _ = ui_tx.tx.send(Ev::Log(match r {
+                    Ok(()) => "test sent. check your phone.".into(),
+                    Err(e) => format!("test failed: {e}"),
+                }));
+                ui_tx.ctx.request_repaint();
+            });
         }
     }
 
@@ -310,8 +475,31 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    /// Runs even while the window is minimized: drain events, phone commands, refresh phone state.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.cfg.phone_web && self.web_task.is_none() {
+            self.start_web(ctx);
+        }
+        while let Ok(c) = self.cmd_rx.try_recv() {
+            match c {
+                web::Cmd::Start => {
+                    if !self.running() {
+                        self.push("start (from phone)");
+                        self.start(ctx);
+                    }
+                }
+                web::Cmd::Stop => {
+                    if self.running() {
+                        self.stop();
+                    }
+                }
+                web::Cmd::Toggle(id) => {
+                    if let Some(on) = self.cfg.chans.iter().find(|c| c.id == id).map(|c| !c.on) {
+                        self.set_chan_on(id, on);
+                    }
+                }
+            }
+        }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 Ev::Log(s) => self.push(&s),
@@ -346,6 +534,13 @@ impl eframe::App for App {
             self.status = Status::Off;
             self.status_text = "idle".into();
         }
+        if self.web_task.is_some() {
+            *self.web_snap.lock().unwrap() = self.snapshot();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         let running = self.running();
 
         egui::Frame::new().fill(BG).inner_margin(Margin::same(12)).show(ui, |ui| {
@@ -354,6 +549,11 @@ impl eframe::App for App {
             // ---- header
             ui.horizontal(|ui| {
                 ui.label(RichText::new("MCTIERS SNIPER").strong().size(13.0).color(FG));
+                let label = if self.phone_page { "< back" } else { "phone" };
+                let b = egui::Button::new(RichText::new(label).size(10.0)).min_size(Vec2::new(0.0, 18.0));
+                if ui.add(b).clicked() {
+                    self.phone_page = !self.phone_page;
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (dot, txt) = match self.status {
                         Status::Off => (Color32::from_gray(70), DIM),
@@ -377,6 +577,11 @@ impl eframe::App for App {
             ui.add_space(6.0);
             thin_line(ui);
             ui.add_space(8.0);
+
+            if self.phone_page {
+                self.phone_ui(ui, &ctx);
+                return;
+            }
 
             // ---- settings
             ui.add_enabled_ui(!running, |ui| {
@@ -467,7 +672,7 @@ impl eframe::App for App {
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for l in &self.logs {
-                                let c = if l.contains("CLICKED") || l.contains("IN QUEUE") { Color32::WHITE } else { Color32::from_gray(165) };
+                                let c = if l.contains("IN QUEUE") { RED } else if l.contains("CLICKED") { Color32::WHITE } else { Color32::from_gray(165) };
                                 ui.label(RichText::new(l).monospace().size(10.5).color(c));
                             }
                         });
@@ -523,6 +728,25 @@ fn paste_menu(r: &egui::Response) {
             ui.close();
         }
     });
+}
+
+/// Draw `text` as a QR code (black on white, with quiet zone).
+fn qr(ui: &mut egui::Ui, text: &str, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 2.0, Color32::WHITE);
+    let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else { return };
+    let w = code.width();
+    let quiet = 2;
+    let m = size / (w + quiet * 2) as f32;
+    for y in 0..w {
+        for x in 0..w {
+            if code[(x, y)] == qrcode::Color::Dark {
+                let min = rect.min + Vec2::new((x + quiet) as f32 * m, (y + quiet) as f32 * m);
+                p.rect_filled(egui::Rect::from_min_size(min, Vec2::splat(m + 0.3)), 0.0, Color32::BLACK);
+            }
+        }
+    }
 }
 
 fn caption(ui: &mut egui::Ui, s: &str) {

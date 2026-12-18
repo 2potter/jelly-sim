@@ -79,6 +79,20 @@ pub struct Job {
     /// keep clicking every N seconds until we're in the queue. 0 = click once.
     pub retry_s: u64,
     pub beep: bool,
+    /// ntfy topic for phone notifications; empty = off
+    pub ntfy_topic: String,
+}
+
+impl Job {
+    fn push(&self, title: &str, msg: String, priority: u8, tags: &'static str) {
+        if self.ntfy_topic.is_empty() {
+            return;
+        }
+        let (topic, title) = (self.ntfy_topic.clone(), title.to_string());
+        tokio::spawn(async move {
+            let _ = crate::notify::send(&topic, &title, &msg, priority, tags).await;
+        });
+    }
 }
 
 /// One queue message with a join button.
@@ -177,6 +191,7 @@ pub async fn run(job: Job, ui: Ui) {
             ui.log(format!("logged in as {name}"));
         }
         Ok(r) if r.status() == 401 => {
+            job.push("Sniper stopped", "Discord token rejected - grab a fresh one".into(), 4, "warning");
             ui.log("token rejected (401). grab a fresh one.");
             ui.status(Status::Error, "bad token");
             return;
@@ -242,6 +257,7 @@ pub async fn run(job: Job, ui: Ui) {
         let started = Instant::now();
         match gateway(&sh).await {
             Stop::Fatal(why) => {
+                sh.job.push("Sniper stopped", why.clone(), 4, "warning");
                 sh.ui.log(why);
                 sh.ui.status(Status::Error, "stopped");
                 return;
@@ -711,6 +727,7 @@ fn announce_joined(sh: &Arc<Shared>, ch: &str, how: &str) {
     let name = sh.chans.get(ch).map(|c| c.1.as_str()).unwrap_or("?");
     sh.ui.log(format!("IN QUEUE in #{name} ({how}) - stopped clicking"));
     sh.ui.send(Ev::Joined(ch.parse().unwrap_or(0)));
+    sh.job.push("Joined the queue", format!("You're in the queue in #{name}"), 5, "white_check_mark");
     if sh.job.beep && sh.job.retry_s > 0 {
         beep();
     }
@@ -1003,7 +1020,7 @@ mod tests {
         Arc::new(Shared {
             job: Job {
                 token: "t".into(), channels: vec![900], enabled, keywords: vec!["join".into()],
-                delay_ms: 0, poll_ms: 0, retry_s, beep: false,
+                delay_ms: 0, poll_ms: 0, retry_s, beep: false, ntfy_topic: String::new(),
             },
             ui: Ui { tx, ctx: eframe::egui::Context::default() },
             http: reqwest::Client::new(),
