@@ -37,8 +37,10 @@ pub enum Ev {
     Status(Status, String),
     /// channel id, resolved name (empty if not visible), visible?
     Chan(u64, String, bool),
-    /// a join button was clicked in this channel
-    Clicked(u64),
+    /// a join click went through in this channel (channel id, attempt number)
+    Clicked(u64, u32),
+    /// we're confirmed in the queue in this channel
+    Joined(u64),
 }
 
 #[derive(Clone)]
@@ -72,7 +74,36 @@ pub struct Job {
     pub keywords: Vec<String>,
     pub delay_ms: u64,
     pub poll_ms: u64,
+    /// keep clicking every N seconds until we're in the queue. 0 = click once.
+    pub retry_s: u64,
     pub beep: bool,
+}
+
+/// One queue message with a join button.
+#[derive(Clone)]
+struct Target {
+    guild: String,
+    channel: String,
+    app: String,
+    flags: u64,
+    custom_id: String,
+    label: String,
+    /// sticky until the button disappears (queue closed): never rejoin after a test or /leave
+    joined: bool,
+    tries: u32,
+    last_click: Option<Instant>,
+    inflight: bool,
+}
+
+impl Target {
+    fn due(&self, retry_s: u64) -> bool {
+        !self.joined
+            && !self.inflight
+            && match self.last_click {
+                None => true,
+                Some(t) => retry_s > 0 && t.elapsed() >= Duration::from_secs(retry_s),
+            }
+    }
 }
 
 // ---------------------------------------------------------------- state
@@ -85,8 +116,11 @@ struct Shared {
     /// channel id -> (guild id, channel name)
     chans: HashMap<String, (String, String)>,
     session: Mutex<Option<String>>,
-    /// message ids we already clicked; cleared when the button disappears (re-arm)
-    clicked: Mutex<HashSet<String>>,
+    /// our own user id, to spot ourselves in the queue list
+    me: String,
+    /// message id -> queue message state; removed when the button disappears (re-arm)
+    targets: Mutex<HashMap<String, Target>>,
+    last_reply: Mutex<String>,
     /// nonces of our own clicks, to report INTERACTION_SUCCESS / FAILURE
     nonces: Mutex<HashSet<String>>,
     subs_ok: AtomicBool,
@@ -121,9 +155,11 @@ pub async fn run(job: Job, ui: Ui) {
     };
 
     // Validate token + warm up the TLS/HTTP2 connection to discord.com.
+    let mut me = String::new();
     match http.get(format!("{API}/users/@me")).send().await {
         Ok(r) if r.status().is_success() => {
             let v: Value = r.json().await.unwrap_or_default();
+            me = v["id"].as_str().unwrap_or("").to_string();
             let name = v["global_name"]
                 .as_str()
                 .or(v["username"].as_str())
@@ -182,7 +218,9 @@ pub async fn run(job: Job, ui: Ui) {
         ui,
         http,
         session: Mutex::new(None),
-        clicked: Mutex::new(HashSet::new()),
+        me,
+        targets: Mutex::new(HashMap::new()),
+        last_reply: Mutex::new(String::new()),
         nonces: Mutex::new(HashSet::new()),
         subs_ok: AtomicBool::new(true),
     });
@@ -339,6 +377,9 @@ async fn gateway(sh: &Arc<Shared>) -> Stop {
     let mut poll = tokio::time::interval(poll_every);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let polling = sh.job.poll_ms > 0;
+    let mut retry = tokio::time::interval(Duration::from_millis(250));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let retrying = sh.job.retry_s > 0;
 
     loop {
         tokio::select! {
@@ -349,6 +390,11 @@ async fn gateway(sh: &Arc<Shared>) -> Stop {
                 acked = false;
                 if tx.send(Message::text(json!({"op":1,"d":seq}).to_string())).await.is_err() {
                     return Stop::Retry("send failed".into());
+                }
+            }
+            _ = retry.tick(), if retrying => {
+                if sh.session.lock().unwrap().is_some() {
+                    fire_due(sh);
                 }
             }
             _ = poll.tick(), if polling => {
@@ -481,20 +527,29 @@ fn on_message(sh: &Arc<Shared>, d: &str, t0: Instant) {
         return;
     }
     let Ok(v) = serde_json::from_str::<Value>(d) else { return };
-    handle_message(sh, &v, t0, true);
+    handle_message(sh, &v, d, t0, true);
 }
 
-fn handle_message(sh: &Arc<Shared>, v: &Value, t0: Instant, live: bool) {
+fn handle_message(sh: &Arc<Shared>, v: &Value, raw: &str, t0: Instant, live: bool) {
     let Some(ch) = v["channel_id"].as_str() else { return };
     let Some(mid) = v["id"].as_str() else { return };
     let flags = v["flags"].as_u64().unwrap_or(0);
 
-    // Ephemeral reply from the bot (e.g. "you joined the queue"): show it.
+    // Ephemeral reply from the bot (e.g. "you joined the queue"): show it, and
+    // treat clear "you're in" replies as joined.
     if flags & 64 != 0 {
         if live {
             let s = summary(v);
             if !s.is_empty() {
-                sh.ui.log(format!("> {s}"));
+                let mut last = sh.last_reply.lock().unwrap();
+                if *last != s {
+                    sh.ui.log(format!("> {s}"));
+                    *last = s.clone();
+                }
+                drop(last);
+                if reply_means_joined(&s) {
+                    mark_joined(sh, |t| t.channel == ch);
+                }
             }
         }
         return;
@@ -502,33 +557,110 @@ fn handle_message(sh: &Arc<Shared>, v: &Value, t0: Instant, live: bool) {
     // Partial MESSAGE_UPDATE without components: nothing to decide.
     let Some(comps) = v.get("components") else { return };
 
-    match find_button(comps, &sh.job.keywords) {
-        None => {
-            // Button gone (queue closed) -> re-arm for when it comes back.
-            sh.clicked.lock().unwrap().remove(mid);
-        }
-        Some((custom_id, label)) => {
-            if !sh.clicked.lock().unwrap().insert(mid.to_string()) {
-                return;
-            }
-            let guild = v["guild_id"]
+    let Some((custom_id, label)) = find_button(comps, &sh.job.keywords) else {
+        // Button gone (queue closed) -> re-arm for when it comes back.
+        sh.targets.lock().unwrap().remove(mid);
+        return;
+    };
+    let in_list = !sh.me.is_empty()
+        && (raw.contains(&format!("<@{}>", sh.me)) || raw.contains(&format!("<@!{}>", sh.me)));
+
+    let fire = {
+        let mut map = sh.targets.lock().unwrap();
+        let t = map.entry(mid.to_string()).or_insert_with(|| Target {
+            guild: v["guild_id"]
                 .as_str()
                 .map(str::to_string)
                 .or_else(|| sh.chans.get(ch).map(|c| c.0.clone()))
-                .unwrap_or_default();
-            let app = v["application_id"]
+                .unwrap_or_default(),
+            channel: ch.to_string(),
+            app: v["application_id"]
                 .as_str()
                 .or(v["author"]["id"].as_str())
                 .unwrap_or_default()
-                .to_string();
-            let sh = sh.clone();
-            let ch = ch.to_string();
-            let mid = mid.to_string();
-            tokio::spawn(async move {
-                click(&sh, guild, ch, mid, app, flags, custom_id, label, t0).await;
-            });
+                .to_string(),
+            flags,
+            custom_id: custom_id.clone(),
+            label: label.clone(),
+            joined: false,
+            tries: 0,
+            last_click: None,
+            inflight: false,
+        });
+        t.custom_id = custom_id;
+        t.label = label;
+        t.flags = flags;
+        if in_list && !t.joined {
+            t.joined = true;
+            drop(map);
+            announce_joined(sh, ch, "you're in the list");
+            return;
+        }
+        if t.due(sh.job.retry_s) {
+            t.inflight = true;
+            t.tries += 1;
+            t.last_click = Some(Instant::now());
+            Some(t.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(t) = fire {
+        let sh = sh.clone();
+        let mid = mid.to_string();
+        tokio::spawn(async move { click(&sh, t, mid, t0).await });
+    }
+}
+
+/// Retry ticker: click every queue message we're not in yet whose retry time has come.
+fn fire_due(sh: &Arc<Shared>) {
+    let due: Vec<(String, Target)> = {
+        let mut map = sh.targets.lock().unwrap();
+        map.iter_mut()
+            .filter(|(_, t)| sh.is_on(&t.channel) && t.due(sh.job.retry_s))
+            .map(|(mid, t)| {
+                t.inflight = true;
+                t.tries += 1;
+                t.last_click = Some(Instant::now());
+                (mid.clone(), t.clone())
+            })
+            .collect()
+    };
+    for (mid, t) in due {
+        let sh = sh.clone();
+        tokio::spawn(async move { click(&sh, t, mid, Instant::now()).await });
+    }
+}
+
+fn mark_joined(sh: &Arc<Shared>, pick: impl Fn(&Target) -> bool) {
+    let mut newly = Vec::new();
+    for t in sh.targets.lock().unwrap().values_mut() {
+        if pick(t) && !t.joined {
+            t.joined = true;
+            newly.push(t.channel.clone());
         }
     }
+    newly.dedup();
+    for ch in newly {
+        announce_joined(sh, &ch, "bot confirmed");
+    }
+}
+
+fn announce_joined(sh: &Arc<Shared>, ch: &str, how: &str) {
+    let name = sh.chans.get(ch).map(|c| c.1.as_str()).unwrap_or("?");
+    sh.ui.log(format!("IN QUEUE in #{name} ({how}) - stopped clicking"));
+    sh.ui.send(Ev::Joined(ch.parse().unwrap_or(0)));
+    if sh.job.beep && sh.job.retry_s > 0 {
+        beep();
+    }
+}
+
+/// Does an ephemeral bot reply say we're in? Errors / full / cooldown don't count.
+fn reply_means_joined(s: &str) -> bool {
+    let l = s.to_lowercase();
+    let good = ["joined", "added to", "already in", "you are now in", "you're now in", "your position"];
+    let bad = ["full", "not ", "cannot", "can't", "unable", "failed", "error", "cooldown", "wait ", "must "];
+    good.iter().any(|g| l.contains(g)) && !bad.iter().any(|b| l.contains(b))
 }
 
 /// Depth-first search for an enabled, non-link button whose label matches a keyword.
@@ -582,72 +714,87 @@ fn snowflake() -> String {
     ((ms - 1_420_070_400_000) << 22).to_string()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn click(
-    sh: &Arc<Shared>,
-    guild: String,
-    channel: String,
-    message: String,
-    app: String,
-    flags: u64,
-    custom_id: String,
-    label: String,
-    t0: Instant,
-) {
-    if sh.job.delay_ms > 0 {
+async fn click(sh: &Arc<Shared>, t: Target, message: String, t0: Instant) {
+    if sh.job.delay_ms > 0 && t.tries == 1 {
         tokio::time::sleep(Duration::from_millis(sh.job.delay_ms)).await;
     }
+    let done = |sh: &Arc<Shared>| {
+        if let Some(x) = sh.targets.lock().unwrap().get_mut(&message) {
+            x.inflight = false;
+        }
+    };
     let Some(session) = sh.session.lock().unwrap().clone() else {
-        sh.clicked.lock().unwrap().remove(&message);
+        if let Some(x) = sh.targets.lock().unwrap().get_mut(&message) {
+            x.inflight = false;
+            x.last_click = None;
+            x.tries = x.tries.saturating_sub(1);
+        }
         return;
     };
     let nonce = snowflake();
     let mut body = json!({
         "type": 3,
         "nonce": nonce,
-        "channel_id": channel,
-        "message_flags": flags,
+        "channel_id": t.channel,
+        "message_flags": t.flags,
         "message_id": message,
-        "application_id": app,
+        "application_id": t.app,
         "session_id": session,
-        "data": {"component_type": 2, "custom_id": custom_id}
+        "data": {"component_type": 2, "custom_id": t.custom_id}
     });
-    if !guild.is_empty() {
-        body["guild_id"] = json!(guild);
+    if !t.guild.is_empty() {
+        body["guild_id"] = json!(t.guild);
     }
-    sh.nonces.lock().unwrap().insert(nonce);
-    let name = sh.chans.get(&channel).map(|c| c.1.as_str()).unwrap_or("?");
+    let first = t.tries == 1;
+    if first {
+        sh.nonces.lock().unwrap().insert(nonce);
+    }
+    let name = sh.chans.get(&t.channel).map(|c| c.1.as_str()).unwrap_or("?");
+    let chan_id: u64 = t.channel.parse().unwrap_or(0);
 
     for _ in 0..3 {
         match sh.http.post(format!("{API}/interactions")).json(&body).send().await {
             Ok(r) if r.status().is_success() => {
-                let ms = t0.elapsed().as_millis();
-                sh.ui.log(format!("CLICKED \"{label}\" in #{name} - {ms} ms"));
-                sh.ui.send(Ev::Clicked(channel.parse().unwrap_or(0)));
-                if sh.job.beep {
-                    beep();
+                if first {
+                    let ms = t0.elapsed().as_millis();
+                    sh.ui.log(format!("CLICKED \"{}\" in #{name} - {ms} ms", t.label));
+                    if sh.job.beep && sh.job.retry_s == 0 {
+                        beep();
+                    }
+                } else if t.tries % 10 == 0 {
+                    sh.ui.log(format!("not in yet, still clicking #{name} (x{})", t.tries));
                 }
+                sh.ui.send(Ev::Clicked(chan_id, t.tries));
+                done(sh);
                 return;
             }
             Ok(r) if r.status() == 429 => {
                 let v: Value = r.json().await.unwrap_or_default();
                 let wait = v["retry_after"].as_f64().unwrap_or(0.5).min(5.0);
-                sh.ui.log(format!("rate limited, retry in {wait:.2}s"));
+                if first {
+                    sh.ui.log(format!("rate limited, retry in {wait:.2}s"));
+                }
                 tokio::time::sleep(Duration::from_secs_f64(wait)).await;
             }
             Ok(r) => {
                 let st = r.status();
-                let txt = r.text().await.unwrap_or_default();
-                let txt: String = txt.chars().take(120).collect();
-                sh.ui.log(format!("click failed {st}: {txt}"));
+                if first || t.tries % 10 == 0 {
+                    let txt = r.text().await.unwrap_or_default();
+                    let txt: String = txt.chars().take(120).collect();
+                    sh.ui.log(format!("click failed {st}: {txt}"));
+                }
+                done(sh);
                 return;
             }
             Err(e) => {
-                sh.ui.log(format!("click error: {e}"));
+                if first {
+                    sh.ui.log(format!("click error: {e}"));
+                }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
         }
     }
+    done(sh);
 }
 
 /// Fetch the latest messages of every watched channel and run them through the matcher.
@@ -663,7 +810,8 @@ async fn scan(sh: &Arc<Shared>, limit: u8, verbose: bool) {
             Ok(r) if r.status().is_success() => {
                 if let Ok(Value::Array(msgs)) = r.json::<Value>().await {
                     for m in msgs.iter() {
-                        handle_message(sh, m, t0, false);
+                        let raw = serde_json::to_string(m).unwrap_or_default();
+                        handle_message(sh, m, &raw, t0, false);
                     }
                 }
             }
@@ -715,6 +863,120 @@ mod tests {
              "accessory":{"type":2,"style":1,"label":"JOIN","custom_id":"v2"}}
         ]}]);
         assert_eq!(find_button(&v, &["join".to_string()]).unwrap().0, "v2");
+    }
+
+    #[test]
+    fn reads_bot_replies() {
+        assert!(reply_means_joined("You have joined the queue!"));
+        assert!(reply_means_joined("You are already in the waitlist."));
+        assert!(!reply_means_joined("The queue is full, you have not joined."));
+        assert!(!reply_means_joined("You cannot join while on cooldown"));
+    }
+
+    #[test]
+    fn retry_timing() {
+        let mut t = Target {
+            guild: String::new(), channel: String::new(), app: String::new(), flags: 0,
+            custom_id: String::new(), label: String::new(),
+            joined: false, tries: 0, last_click: None, inflight: false,
+        };
+        assert!(t.due(0) && t.due(3));
+        t.last_click = Some(Instant::now());
+        assert!(!t.due(0) && !t.due(3));
+        t.last_click = Some(Instant::now() - Duration::from_secs(4));
+        assert!(!t.due(0) && t.due(3));
+        t.joined = true;
+        assert!(!t.due(3));
+    }
+
+    fn test_shared(retry_s: u64) -> Arc<Shared> {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let enabled: Enabled = Arc::new(Mutex::new(["900".to_string()].into_iter().collect()));
+        Arc::new(Shared {
+            job: Job {
+                token: "t".into(), channels: vec![900], enabled, keywords: vec!["join".into()],
+                delay_ms: 0, poll_ms: 0, retry_s, beep: false,
+            },
+            ui: Ui { tx, ctx: eframe::egui::Context::default() },
+            http: reqwest::Client::new(),
+            watched: ["900".to_string()].into_iter().collect(),
+            chans: [("900".to_string(), ("1".to_string(), "waitlist-eu".to_string()))].into_iter().collect(),
+            session: Mutex::new(Some("sess".into())),
+            me: "555".into(),
+            targets: Mutex::new(HashMap::new()),
+            last_reply: Mutex::new(String::new()),
+            nonces: Mutex::new(HashSet::new()),
+            subs_ok: AtomicBool::new(true),
+        })
+    }
+
+    /// Shaped like the MCTiers waitlist message: embed listing the queue + Join Queue button.
+    fn queue_msg(members: &[&str]) -> Value {
+        let list: String = members.iter().enumerate().map(|(i, m)| format!("{}. <@{m}>\n", i + 1)).collect();
+        json!({
+            "id": "777", "channel_id": "900", "guild_id": "1", "author": {"id": "42"}, "flags": 0,
+            "embeds": [{"description": format!("Queue ({}/20):\n{list}", members.len())}],
+            "components": [{"type":1,"components":[{"type":2,"style":1,"label":"Join Queue","custom_id":"join-queue"}]}]
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn keeps_trying_until_in_list_then_stops() {
+        rustls::crypto::ring::default_provider().install_default().ok();
+        let sh = test_shared(3);
+        let full: Vec<&str> = (0..20).map(|_| "111").collect();
+        let m = queue_msg(&full);
+        let raw = m.to_string();
+        // Queue already open on start, we're not in it -> click.
+        handle_message(&sh, &m, &raw, Instant::now(), false);
+        {
+            let map = sh.targets.lock().unwrap();
+            let t = &map["777"];
+            assert_eq!(t.tries, 1);
+            assert!(!t.joined);
+        }
+        // Pretend the click finished 4s ago -> the next 10s update must click again.
+        {
+            let mut map = sh.targets.lock().unwrap();
+            let t = map.get_mut("777").unwrap();
+            t.inflight = false;
+            t.last_click = Some(Instant::now() - Duration::from_secs(4));
+        }
+        handle_message(&sh, &m, &raw, Instant::now(), true);
+        assert_eq!(sh.targets.lock().unwrap()["777"].tries, 2);
+        // We show up in the list -> joined, no more clicks even after the interval.
+        let mut with_me = full.clone();
+        with_me[5] = "555";
+        let m2 = queue_msg(&with_me);
+        {
+            let mut map = sh.targets.lock().unwrap();
+            let t = map.get_mut("777").unwrap();
+            t.inflight = false;
+            t.last_click = Some(Instant::now() - Duration::from_secs(10));
+        }
+        handle_message(&sh, &m2, &m2.to_string(), Instant::now(), true);
+        assert!(sh.targets.lock().unwrap()["777"].joined);
+        // After our test we drop off the list: must NOT rejoin.
+        handle_message(&sh, &m, &raw, Instant::now(), true);
+        let t = sh.targets.lock().unwrap()["777"].clone();
+        assert!(t.joined);
+        assert_eq!(t.tries, 2);
+        // Queue closes (button gone) -> re-armed for next time.
+        let mut closed = m.clone();
+        closed["components"] = json!([]);
+        handle_message(&sh, &closed, &closed.to_string(), Instant::now(), true);
+        assert!(sh.targets.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn already_in_queue_on_start_does_not_click() {
+        rustls::crypto::ring::default_provider().install_default().ok();
+        let sh = test_shared(3);
+        let m = queue_msg(&["111", "555"]);
+        handle_message(&sh, &m, &m.to_string(), Instant::now(), false);
+        let t = sh.targets.lock().unwrap()["777"].clone();
+        assert!(t.joined);
+        assert_eq!(t.tries, 0);
     }
 
     #[test]

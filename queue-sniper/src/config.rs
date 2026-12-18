@@ -29,6 +29,8 @@ pub struct Config {
     pub delay_ms: u64,
     /// Backup REST polling interval. 0 = off (gateway only).
     pub poll_ms: u64,
+    /// Keep clicking every N seconds until we're in the queue. 0 = click once.
+    pub retry_s: u64,
     pub beep: bool,
     pub on_top: bool,
 }
@@ -42,6 +44,7 @@ impl Default for Config {
             keywords: "join".into(),
             delay_ms: 0,
             poll_ms: 0,
+            retry_s: 3,
             beep: true,
             on_top: false,
         }

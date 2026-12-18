@@ -48,6 +48,13 @@ fn main() -> eframe::Result {
     )
 }
 
+#[derive(Default, Clone, Copy)]
+struct ChanRt {
+    tries: u32,
+    joined: bool,
+    visible: Option<bool>,
+}
+
 struct App {
     cfg: Config,
     rt: tokio::runtime::Runtime,
@@ -61,8 +68,8 @@ struct App {
     clicks: u32,
     /// channels switched on; shared live with the sniper task
     enabled: discord::Enabled,
-    /// per-channel runtime info: (clicks, visible?)
-    chan_rt: HashMap<u64, (u32, Option<bool>)>,
+    /// per-channel runtime info
+    chan_rt: HashMap<u64, ChanRt>,
     add_text: String,
 }
 
@@ -106,13 +113,13 @@ impl App {
             return;
         }
         self.cfg.token = "x".repeat(72);
-        for (i, (name, on)) in [("sword-queue", true), ("axe-queue", true), ("crystal-queue", true), ("uhc-queue", false)]
+        for (i, (name, on)) in [("waitlist-eu", true), ("waitlist-na", true), ("waitlist-as", true), ("waitlist-au", false)]
             .into_iter()
             .enumerate()
         {
             let id = 1_100_000_000_000_000_000 + i as u64;
             self.cfg.chans.push(config::Chan { id, name: name.into(), on });
-            self.chan_rt.insert(id, (0, Some(true)));
+            self.chan_rt.insert(id, ChanRt { visible: Some(true), ..Default::default() });
         }
         self.logs.clear();
         self.task = Some(self.rt.spawn(std::future::pending::<()>()));
@@ -125,12 +132,16 @@ impl App {
         ];
         if mode == "clicked" {
             lines.extend([
-                "CLICKED \"Join Queue\" in #sword-queue - 61 ms",
+                "CLICKED \"Join Queue\" in #waitlist-eu - 61 ms",
+                "CLICKED \"Join Queue\" in #waitlist-na - 58 ms",
                 "bot accepted the click",
-                "> You have joined the queue. Position: 1",
+                "> The queue is full (20/20).",
+                "not in yet, still clicking #waitlist-na (x10)",
+                "IN QUEUE in #waitlist-eu (you're in the list) - stopped clicking",
             ]);
-            self.clicks = 1;
-            self.chan_rt.insert(1_100_000_000_000_000_000, (1, Some(true)));
+            self.clicks = 16;
+            self.chan_rt.insert(1_100_000_000_000_000_000, ChanRt { tries: 3, joined: true, visible: Some(true) });
+            self.chan_rt.insert(1_100_000_000_000_000_001, ChanRt { tries: 13, joined: false, visible: Some(true) });
         }
         for l in lines {
             self.push(l);
@@ -167,9 +178,15 @@ impl App {
             },
             delay_ms: self.cfg.delay_ms,
             poll_ms: self.cfg.poll_ms,
+            retry_s: self.cfg.retry_s,
             beep: self.cfg.beep,
         };
         let ui = discord::Ui { tx: self.tx.clone(), ctx: ctx.clone() };
+        // New run: forget old per-channel results.
+        for rt in self.chan_rt.values_mut() {
+            rt.tries = 0;
+            rt.joined = false;
+        }
         self.task = Some(self.rt.spawn(discord::run(job, ui)));
     }
 
@@ -238,7 +255,8 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.spacing_mut().interact_size.y = row_h;
                         for (i, c) in self.cfg.chans.iter_mut().enumerate() {
-                            let (clicks, vis) = self.chan_rt.get(&c.id).copied().unwrap_or((0, None));
+                            let rt = self.chan_rt.get(&c.id).copied().unwrap_or_default();
+                            let vis = rt.visible;
                             ui.horizontal(|ui| {
                                 let name = if c.name.is_empty() { c.id.to_string() } else { format!("#{}", c.name) };
                                 let col = if !c.on { DIM } else if vis == Some(false) { Color32::from_gray(150) } else { FG };
@@ -256,8 +274,10 @@ impl App {
                                     if x.clicked() {
                                         remove = Some(i);
                                     }
-                                    if clicks > 0 {
-                                        ui.label(RichText::new(format!("{clicks} clicked")).size(10.0).color(FG));
+                                    if rt.joined {
+                                        ui.label(RichText::new("IN QUEUE").size(10.0).strong().color(Color32::WHITE));
+                                    } else if rt.tries > 0 {
+                                        ui.label(RichText::new(format!("trying x{}", rt.tries)).size(10.0).color(DIM));
                                     }
                                 });
                             });
@@ -296,7 +316,7 @@ impl eframe::App for App {
                     self.status_text = s;
                 }
                 Ev::Chan(id, name, ok) => {
-                    self.chan_rt.entry(id).or_default().1 = Some(ok);
+                    self.chan_rt.entry(id).or_default().visible = Some(ok);
                     if let Some(c) = self.cfg.chans.iter_mut().find(|c| c.id == id) {
                         if ok && !name.is_empty() && c.name != name {
                             c.name = name;
@@ -304,9 +324,13 @@ impl eframe::App for App {
                         }
                     }
                 }
-                Ev::Clicked(id) => {
+                Ev::Clicked(id, n) => {
                     self.clicks += 1;
-                    self.chan_rt.entry(id).or_default().0 += 1;
+                    let rt = self.chan_rt.entry(id).or_default();
+                    rt.tries = rt.tries.max(n);
+                }
+                Ev::Joined(id) => {
+                    self.chan_rt.entry(id).or_default().joined = true;
                 }
             }
         }
@@ -365,14 +389,17 @@ impl eframe::App for App {
                     }
                 });
                 ui.add_space(6.0);
-                ui.columns(3, |c| {
-                    caption(&mut c[0], "BUTTON TEXT");
+                ui.columns(4, |c| {
+                    caption(&mut c[0], "BUTTON");
                     c[0].add_sized([c[0].available_width(), 24.0], TextEdit::singleline(&mut self.cfg.keywords));
                     caption(&mut c[1], "DELAY MS");
                     c[1].add_sized([c[1].available_width(), 24.0], egui::DragValue::new(&mut self.cfg.delay_ms).range(0..=5000).speed(5));
                     caption(&mut c[2], "POLL MS");
                     c[2].add_sized([c[2].available_width(), 24.0], egui::DragValue::new(&mut self.cfg.poll_ms).range(0..=60000).speed(50))
                         .on_hover_text("backup polling, 0 = off. use 1500+ if live events don't come through");
+                    caption(&mut c[3], "RETRY S");
+                    c[3].add_sized([c[3].available_width(), 24.0], egui::DragValue::new(&mut self.cfg.retry_s).range(0..=120).speed(0.2))
+                        .on_hover_text("keep clicking every N seconds until you're in the queue. 0 = click once");
                 });
             });
             ui.add_space(6.0);
@@ -431,7 +458,7 @@ impl eframe::App for App {
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for l in &self.logs {
-                                let c = if l.contains("CLICKED") { Color32::WHITE } else { Color32::from_gray(165) };
+                                let c = if l.contains("CLICKED") || l.contains("IN QUEUE") { Color32::WHITE } else { Color32::from_gray(165) };
                                 ui.label(RichText::new(l).monospace().size(10.5).color(c));
                             }
                         });

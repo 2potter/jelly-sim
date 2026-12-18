@@ -22,10 +22,11 @@ When a message or edit in that channel has an enabled button whose label contain
 |---|---|
 | Button text | Comma-separated keywords matched against the button label (case-insensitive). |
 | Delay ms | Waits this long before clicking. Leave it at 0 for the fastest click. |
+| Retry s | Keeps clicking every N seconds until you're in the queue (default 3). 0 = click once. |
 | Poll ms | Backup: also re-reads the channel every N ms (min 1000). Leave it at 0 unless live events don't come through. |
 | beep / on top | Beeps on click / keeps the window above other windows. |
 
-After clicking a message, the app re-arms on its own: once the Join button disappears (queue closed), it clicks again the next time the button comes back.
+**Retry until you're in.** If the queue is open when you press START, it clicks right away. If it's full, it keeps clicking every *Retry s* seconds. It stops as soon as you're in, which it detects in two ways: your name appears in the queue list in the bot's message, or the bot replies "joined" / "already in". The row then shows **IN QUEUE** and it beeps. It won't rejoin after your test or after `/leave`. It only re-arms when the Join button disappears (queue closed) and comes back. If you're already in the queue when you press START, it doesn't click.
 
 ## Why it's fast
 
