@@ -87,7 +87,7 @@ function render(s) {
     const nm = document.createElement('span'); nm.className = 'nm';
     nm.textContent = (c.name ? '#' + c.name : c.id) + (c.no_access ? '  (no access)' : '');
     const tag = document.createElement('span'); tag.className = 'tag';
-    tag.textContent = c.joined ? 'IN QUEUE' : c.waiting ? 'full · waiting' : c.tries ? 'trying x' + c.tries : '';
+    tag.textContent = c.joined ? 'IN QUEUE' : c.waiting ? (s.spam && s.running ? 'full · spam x' + c.tries : 'full · waiting') : c.tries ? 'trying x' + c.tries : '';
     r.append(sw, nm, tag);
     r.onclick = () => cmd('toggle', c.id);
     box.append(r);

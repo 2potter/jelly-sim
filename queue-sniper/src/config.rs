@@ -30,7 +30,9 @@ pub struct Config {
     /// Backup REST polling interval. 0 = off (gateway only).
     pub poll_ms: u64,
     /// Keep clicking every N seconds until we're in the queue. 0 = click once.
-    pub retry_s: u64,
+    pub retry_s: f64,
+    /// keep clicking even while the queue shows full (beats the 10 s message refresh)
+    pub spam_full: bool,
     pub beep: bool,
     pub on_top: bool,
     /// serve the phone panel on the local network
@@ -52,7 +54,8 @@ impl Default for Config {
             keywords: "join".into(),
             delay_ms: 0,
             poll_ms: 0,
-            retry_s: 3,
+            retry_s: 1.0,
+            spam_full: true,
             beep: true,
             on_top: false,
             phone_web: false,

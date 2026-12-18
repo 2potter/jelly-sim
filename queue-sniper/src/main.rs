@@ -155,14 +155,16 @@ impl App {
         if mode.contains("clicked") {
             lines.extend([
                 "queue full in #waitlist-eu, waiting for a free spot",
-                "queue full in #waitlist-na, waiting for a free spot",
+                "queue full in #waitlist-na, spamming join until a spot opens",
+                "> The queue is full. Try again later.",
+                "not in yet, still clicking #waitlist-na (x10)",
                 "spot opened in #waitlist-eu, clicking",
                 "CLICKED \"Join Queue\" in #waitlist-eu - 61 ms",
                 "IN QUEUE in #waitlist-eu (you're in the list) - stopped clicking",
             ]);
             self.clicks = 1;
             self.chan_rt.insert(1_100_000_000_000_000_000, ChanRt { tries: 1, joined: true, visible: Some(true), ..Default::default() });
-            self.chan_rt.insert(1_100_000_000_000_000_001, ChanRt { tries: 1, waiting: true, visible: Some(true), ..Default::default() });
+            self.chan_rt.insert(1_100_000_000_000_000_001, ChanRt { tries: 14, waiting: true, visible: Some(true), ..Default::default() });
         }
         for l in lines {
             self.push(l);
@@ -200,6 +202,7 @@ impl App {
             delay_ms: self.cfg.delay_ms,
             poll_ms: self.cfg.poll_ms,
             retry_s: self.cfg.retry_s,
+            spam_full: self.cfg.spam_full,
             beep: self.cfg.beep,
             ntfy_topic: if self.cfg.push { self.cfg.ntfy_topic.clone() } else { String::new() },
         };
@@ -303,6 +306,8 @@ impl App {
                                     }
                                     if rt.joined {
                                         ui.label(RichText::new("IN QUEUE").size(10.0).strong().color(RED));
+                                    } else if rt.waiting && self.cfg.spam_full && running {
+                                        ui.label(RichText::new(format!("full · spam x{}", rt.tries)).size(10.0).color(DIM));
                                     } else if rt.waiting {
                                         ui.label(RichText::new("full · waiting").size(10.0).color(DIM));
                                     } else if rt.tries > 0 {
@@ -377,6 +382,7 @@ impl App {
             status_text: self.status_text.clone(),
             running: self.running(),
             clicks: self.clicks,
+            spam: self.cfg.spam_full,
             chans: self
                 .cfg
                 .chans
@@ -612,8 +618,8 @@ impl eframe::App for App {
                     c[2].add_sized([c[2].available_width(), 24.0], egui::DragValue::new(&mut self.cfg.poll_ms).range(0..=60000).speed(50))
                         .on_hover_text("backup polling, 0 = off. use 1500+ if live events don't come through");
                     caption(&mut c[3], "RETRY S");
-                    c[3].add_sized([c[3].available_width(), 24.0], egui::DragValue::new(&mut self.cfg.retry_s).range(0..=120).speed(0.2))
-                        .on_hover_text("keep clicking every N seconds until you're in the queue. 0 = click once");
+                    c[3].add_sized([c[3].available_width(), 24.0], egui::DragValue::new(&mut self.cfg.retry_s).range(0.0..=120.0).speed(0.05).fixed_decimals(1))
+                        .on_hover_text("click again every N seconds until you're in the queue (min 0.3). 0 = click once");
                 });
             });
             ui.add_space(6.0);
@@ -621,6 +627,10 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.cfg.beep, RichText::new("beep").size(11.5));
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.checkbox(&mut self.cfg.spam_full, RichText::new("spam").size(11.5))
+                        .on_hover_text("keep clicking while the queue shows full, every RETRY S seconds.\nfaster than waiting for the 10 s queue refresh, but the bot replies \"queue is full\" each time");
+                });
                 if ui.checkbox(&mut self.cfg.on_top, RichText::new("on top").size(11.5)).changed() {
                     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.cfg.on_top {
                         WindowLevel::AlwaysOnTop

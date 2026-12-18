@@ -77,7 +77,9 @@ pub struct Job {
     pub delay_ms: u64,
     pub poll_ms: u64,
     /// keep clicking every N seconds until we're in the queue. 0 = click once.
-    pub retry_s: u64,
+    pub retry_s: f64,
+    /// keep clicking while the queue shows full
+    pub spam_full: bool,
     pub beep: bool,
     /// ntfy topic for phone notifications; empty = off
     pub ntfy_topic: String,
@@ -116,14 +118,18 @@ struct Target {
 }
 
 impl Target {
-    fn due(&self, retry_s: u64) -> bool {
+    /// Retry interval actually used (never faster than 0.3 s).
+    fn every(retry_s: f64) -> Option<Duration> {
+        (retry_s > 0.0).then(|| Duration::from_secs_f64(retry_s.max(0.3)))
+    }
+
+    fn due(&self, retry_s: f64, spam: bool) -> bool {
         !self.joined
             && !self.inflight
-            && !self.full
-            && !self.paused
+            && (spam || (!self.full && !self.paused))
             && match self.last_click {
                 None => true,
-                Some(t) => retry_s > 0 && t.elapsed() >= Duration::from_secs(retry_s),
+                Some(t) => Self::every(retry_s).is_some_and(|e| t.elapsed() >= e),
             }
     }
 }
@@ -410,9 +416,9 @@ async fn gateway(sh: &Arc<Shared>) -> Stop {
     let mut poll = tokio::time::interval(poll_every);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let polling = sh.job.poll_ms > 0;
-    let mut retry = tokio::time::interval(Duration::from_millis(250));
+    let mut retry = tokio::time::interval(Duration::from_millis(100));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let retrying = sh.job.retry_s > 0;
+    let retrying = sh.job.retry_s > 0.0;
 
     loop {
         tokio::select! {
@@ -660,7 +666,9 @@ fn handle_message(sh: &Arc<Shared>, v: &Value, raw: &str, t0: Instant, live: boo
         let waiting_after = t.full || t.paused;
         if waiting_before != waiting_after && !t.joined && !in_list {
             let name = sh.chans.get(ch).map(|c| c.1.as_str()).unwrap_or("?");
-            if waiting_after {
+            if waiting_after && sh.job.spam_full {
+                sh.ui.log(format!("queue full in #{name}, spamming join until a spot opens"));
+            } else if waiting_after {
                 sh.ui.log(format!("queue full in #{name}, waiting for a free spot"));
             } else if opened {
                 sh.ui.log(format!("spot opened in #{name}, clicking"));
@@ -673,7 +681,7 @@ fn handle_message(sh: &Arc<Shared>, v: &Value, raw: &str, t0: Instant, live: boo
             announce_joined(sh, ch, "you're in the list");
             return;
         }
-        if t.due(sh.job.retry_s) {
+        if t.due(sh.job.retry_s, sh.job.spam_full) {
             t.inflight = true;
             t.tries += 1;
             t.last_click = Some(Instant::now());
@@ -694,7 +702,7 @@ fn fire_due(sh: &Arc<Shared>) {
     let due: Vec<(String, Target)> = {
         let mut map = sh.targets.lock().unwrap();
         map.iter_mut()
-            .filter(|(_, t)| sh.is_on(&t.channel) && t.due(sh.job.retry_s))
+            .filter(|(_, t)| sh.is_on(&t.channel) && t.due(sh.job.retry_s, sh.job.spam_full))
             .map(|(mid, t)| {
                 t.inflight = true;
                 t.tries += 1;
@@ -728,7 +736,7 @@ fn announce_joined(sh: &Arc<Shared>, ch: &str, how: &str) {
     sh.ui.log(format!("IN QUEUE in #{name} ({how}) - stopped clicking"));
     sh.ui.send(Ev::Joined(ch.parse().unwrap_or(0)));
     sh.job.push("Joined the queue", format!("You're in the queue in #{name}"), 5, "white_check_mark");
-    if sh.job.beep && sh.job.retry_s > 0 {
+    if sh.job.beep && sh.job.retry_s > 0.0 {
         beep();
     }
 }
@@ -883,7 +891,7 @@ async fn click(sh: &Arc<Shared>, t: Target, message: String, t0: Instant) {
                 if first {
                     let ms = t0.elapsed().as_millis();
                     sh.ui.log(format!("CLICKED \"{}\" in #{name} - {ms} ms", t.label));
-                    if sh.job.beep && sh.job.retry_s == 0 {
+                    if sh.job.beep && sh.job.retry_s <= 0.0 {
                         beep();
                     }
                 } else if t.tries % 10 == 0 {
@@ -1005,22 +1013,31 @@ mod tests {
             custom_id: String::new(), label: String::new(),
             joined: false, tries: 0, last_click: None, inflight: false, full: false, paused: false,
         };
-        assert!(t.due(0) && t.due(3));
+        assert!(t.due(0.0, false) && t.due(3.0, false));
         t.last_click = Some(Instant::now());
-        assert!(!t.due(0) && !t.due(3));
+        assert!(!t.due(0.0, false) && !t.due(3.0, false));
         t.last_click = Some(Instant::now() - Duration::from_secs(4));
-        assert!(!t.due(0) && t.due(3));
+        assert!(!t.due(0.0, false) && t.due(3.0, false));
+        // full queue: quiet mode waits, spam mode keeps clicking
+        t.full = true;
+        assert!(!t.due(3.0, false) && t.due(3.0, true));
+        t.last_click = Some(Instant::now() - Duration::from_millis(600));
+        assert!(t.due(0.5, true) && !t.due(1.0, true));
         t.joined = true;
-        assert!(!t.due(3));
+        assert!(!t.due(3.0, true));
     }
 
-    fn test_shared(retry_s: u64) -> Arc<Shared> {
+    fn test_shared(retry_s: f64) -> Arc<Shared> {
+        test_shared_with(retry_s, false)
+    }
+
+    fn test_shared_with(retry_s: f64, spam_full: bool) -> Arc<Shared> {
         let (tx, _rx) = std::sync::mpsc::channel();
         let enabled: Enabled = Arc::new(Mutex::new(["900".to_string()].into_iter().collect()));
         Arc::new(Shared {
             job: Job {
                 token: "t".into(), channels: vec![900], enabled, keywords: vec!["join".into()],
-                delay_ms: 0, poll_ms: 0, retry_s, beep: false, ntfy_topic: String::new(),
+                delay_ms: 0, poll_ms: 0, retry_s, spam_full, beep: false, ntfy_topic: String::new(),
             },
             ui: Ui { tx, ctx: eframe::egui::Context::default() },
             http: reqwest::Client::new(),
@@ -1049,7 +1066,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn keeps_trying_until_in_list_then_stops() {
         rustls::crypto::ring::default_provider().install_default().ok();
-        let sh = test_shared(3);
+        let sh = test_shared(3.0);
         let full: Vec<&str> = (0..19).map(|_| "111").collect(); // 19/20: room left
         let m = queue_msg(&full);
         let raw = m.to_string();
@@ -1106,7 +1123,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn full_queue_waits_then_clicks_when_spot_opens() {
         rustls::crypto::ring::default_provider().install_default().ok();
-        let sh = test_shared(3);
+        let sh = test_shared(3.0);
         let twenty: Vec<&str> = (0..20).map(|_| "111").collect();
         let m = queue_msg(&twenty);
         // Full on start: no click.
@@ -1137,9 +1154,45 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn spam_mode_clicks_while_full_until_in() {
+        rustls::crypto::ring::default_provider().install_default().ok();
+        let sh = test_shared_with(1.0, true);
+        let twenty: Vec<&str> = (0..20).map(|_| "111").collect();
+        let m = queue_msg(&twenty);
+        // Full on start: spam mode clicks anyway.
+        handle_message(&sh, &m, &m.to_string(), Instant::now(), false);
+        assert_eq!(sh.targets.lock().unwrap()["777"].tries, 1);
+        // Bot says "full": spam mode doesn't pause; next tick after 1 s clicks again.
+        let reply = json!({"id":"888","channel_id":"900","flags":64,"content":"The queue is full. Try again later."});
+        handle_message(&sh, &reply, &reply.to_string(), Instant::now(), true);
+        {
+            let mut map = sh.targets.lock().unwrap();
+            let t = map.get_mut("777").unwrap();
+            t.inflight = false;
+            t.last_click = Some(Instant::now() - Duration::from_millis(1100));
+        }
+        fire_due(&sh);
+        assert_eq!(sh.targets.lock().unwrap()["777"].tries, 2);
+        // Not again before the interval.
+        sh.targets.lock().unwrap().get_mut("777").unwrap().inflight = false;
+        fire_due(&sh);
+        assert_eq!(sh.targets.lock().unwrap()["777"].tries, 2);
+        // We appear in the list -> stop for good.
+        let mut with_me = twenty.clone();
+        with_me[19] = "555";
+        let m2 = queue_msg(&with_me);
+        handle_message(&sh, &m2, &m2.to_string(), Instant::now(), true);
+        sh.targets.lock().unwrap().get_mut("777").unwrap().last_click = Some(Instant::now() - Duration::from_secs(60));
+        fire_due(&sh);
+        let t = sh.targets.lock().unwrap()["777"].clone();
+        assert!(t.joined);
+        assert_eq!(t.tries, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn already_in_queue_on_start_does_not_click() {
         rustls::crypto::ring::default_provider().install_default().ok();
-        let sh = test_shared(3);
+        let sh = test_shared(3.0);
         let m = queue_msg(&["111", "555"]);
         handle_message(&sh, &m, &m.to_string(), Instant::now(), false);
         let t = sh.targets.lock().unwrap()["777"].clone();
