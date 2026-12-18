@@ -1,6 +1,6 @@
 # MCTiers Sniper
 
-A small black-and-white Windows app that watches the MCTiers queue channel(s) on Discord and clicks the **Join** button the moment it shows up.
+A small black-and-white Windows app that watches any number of MCTiers queue channels on Discord and clicks the **Join** button the moment it shows up.
 
 ![screenshot](dist/screenshot.png)
 
@@ -11,8 +11,10 @@ A small black-and-white Windows app that watches the MCTiers queue channel(s) on
 ## Use
 
 1. **Token**: get it from Discord in a browser: press F12, open the Network tab, click any channel, open any request to `discord.com/api`, and copy the `Authorization` header.
-2. **Queue channel**: right-click the MCTiers waitlist/queue channel, choose *Copy Link* (or *Copy Channel ID*), and paste it. Separate multiple channels with commas.
+2. **Queue channels**: right-click each MCTiers queue channel you want (sword, axe, crystal, ...), choose *Copy Link*, paste it into the channel box and press **+** or Enter. You can paste several links at once.
 3. Press **START**. The status dot turns white and the status reads `WATCHING`.
+
+Every channel in the list is watched at the same time. Tick or untick a channel to switch it on or off, even while it's running, with no restart needed. Each row shows how many times that channel was clicked. Channels your account can't see are marked *(no access)*. Use **x** to remove a channel (stop first).
 
 When a message or edit in that channel has an enabled button whose label contains the **Button text** (default `join`), it gets clicked immediately. The log then shows `CLICKED "Join Queue" in #channel - 63 ms`, followed by the bot's reply.
 

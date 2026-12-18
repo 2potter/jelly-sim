@@ -3,7 +3,8 @@
 mod config;
 mod discord;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use config::Config;
@@ -14,7 +15,7 @@ use eframe::egui::{
 };
 
 const W: f32 = 320.0;
-const H: f32 = 430.0;
+const H: f32 = 520.0;
 
 const BG: Color32 = Color32::from_rgb(0, 0, 0);
 const FIELD: Color32 = Color32::from_rgb(14, 14, 14);
@@ -31,7 +32,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("MCTiers Sniper")
             .with_inner_size([W, H])
-            .with_min_inner_size([W, 340.0])
+            .with_min_inner_size([W, 420.0])
             .with_max_inner_size([520.0, 900.0])
             .with_icon(icon())
             .with_window_level(if cfg.on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }),
@@ -58,6 +59,11 @@ struct App {
     status_text: String,
     show_token: bool,
     clicks: u32,
+    /// channels switched on; shared live with the sniper task
+    enabled: discord::Enabled,
+    /// per-channel runtime info: (clicks, visible?)
+    chan_rt: HashMap<u64, (u32, Option<bool>)>,
+    add_text: String,
 }
 
 impl App {
@@ -82,6 +88,9 @@ impl App {
             status_text: "idle".into(),
             show_token: false,
             clicks: 0,
+            enabled: Arc::new(Mutex::new(HashSet::new())),
+            chan_rt: HashMap::new(),
+            add_text: String::new(),
         };
         #[cfg(feature = "demo")]
         app.demo();
@@ -97,15 +106,22 @@ impl App {
             return;
         }
         self.cfg.token = "x".repeat(72);
-        self.cfg.channels = "https://discord.com/channels/1000000000000000000/1100000000000000000".into();
+        for (i, (name, on)) in [("sword-queue", true), ("axe-queue", true), ("crystal-queue", true), ("uhc-queue", false)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = 1_100_000_000_000_000_000 + i as u64;
+            self.cfg.chans.push(config::Chan { id, name: name.into(), on });
+            self.chan_rt.insert(id, (0, Some(true)));
+        }
         self.logs.clear();
         self.task = Some(self.rt.spawn(std::future::pending::<()>()));
         self.status = Status::Watching;
         self.status_text = "watching".into();
         let mut lines = vec![
             "logged in as steve",
-            "watching #sword-queue",
-            "gateway ready, armed on 1 channel",
+            "found 4/4 channels",
+            "gateway ready, armed on 3 channels",
         ];
         if mode == "clicked" {
             lines.extend([
@@ -114,6 +130,7 @@ impl App {
                 "> You have joined the queue. Position: 1",
             ]);
             self.clicks = 1;
+            self.chan_rt.insert(1_100_000_000_000_000_000, (1, Some(true)));
         }
         for l in lines {
             self.push(l);
@@ -127,18 +144,23 @@ impl App {
     fn start(&mut self, ctx: &egui::Context) {
         self.cfg.save();
         let token = self.cfg.clean_token();
-        let channels = self.cfg.channel_ids();
+        let channels: Vec<u64> = self.cfg.chans.iter().map(|c| c.id).collect();
         if token.is_empty() {
             self.push("no token.");
             return;
         }
-        if channels.is_empty() {
-            self.push("no channel id.");
+        if self.cfg.enabled_ids().is_empty() {
+            self.push("add a queue channel (and switch it on).");
             return;
         }
+        // Fresh shared set each run, so an aborted old task can't see new toggles.
+        self.enabled = Arc::new(Mutex::new(
+            self.cfg.enabled_ids().iter().map(|id| id.to_string()).collect(),
+        ));
         let job = discord::Job {
             token,
             channels,
+            enabled: self.enabled.clone(),
             keywords: {
                 let k = self.cfg.keyword_list();
                 if k.is_empty() { vec!["join".into()] } else { k }
@@ -160,6 +182,101 @@ impl App {
         self.push("stopped.");
     }
 
+    /// Channel list: add box, then one row per channel with on/off, clicks and remove.
+    fn channels_ui(&mut self, ui: &mut egui::Ui, running: bool) {
+        let on = self.cfg.chans.iter().filter(|c| c.on).count();
+        ui.horizontal(|ui| {
+            caption(ui, "QUEUE CHANNELS");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("{on}/{} on", self.cfg.chans.len())).size(9.5).color(DIM));
+            });
+        });
+        ui.add_enabled_ui(!running, |ui| {
+            ui.horizontal(|ui| {
+                let bw = 28.0;
+                let w = ui.available_width() - bw - ui.spacing().item_spacing.x;
+                let r = ui.add_sized(
+                    [w, 24.0],
+                    TextEdit::singleline(&mut self.add_text).hint_text("paste channel link or id"),
+                );
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let plus = ui.add_sized([bw, 24.0], egui::Button::new(RichText::new("+").size(14.0)));
+                if (enter || plus.clicked()) && !self.add_text.trim().is_empty() {
+                    let text = std::mem::take(&mut self.add_text);
+                    if self.cfg.add_channels(&text) == 0 {
+                        self.push("no new channel id found in that.");
+                    }
+                    self.cfg.save();
+                }
+            })
+            .response
+            .on_disabled_hover_text("stop to add channels");
+        });
+
+        let row_h = 20.0;
+        let mut remove = None;
+        let mut toggled = false;
+        egui::Frame::new()
+            .fill(FIELD)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if self.cfg.chans.is_empty() {
+                    ui.add_sized(
+                        [ui.available_width(), row_h],
+                        egui::Label::new(RichText::new("no channels yet").size(11.0).color(DIM)),
+                    );
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("chan_list")
+                    .max_height(row_h * 4.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.spacing_mut().interact_size.y = row_h;
+                        for (i, c) in self.cfg.chans.iter_mut().enumerate() {
+                            let (clicks, vis) = self.chan_rt.get(&c.id).copied().unwrap_or((0, None));
+                            ui.horizontal(|ui| {
+                                let name = if c.name.is_empty() { c.id.to_string() } else { format!("#{}", c.name) };
+                                let col = if !c.on { DIM } else if vis == Some(false) { Color32::from_gray(150) } else { FG };
+                                let name = if vis == Some(false) { format!("{name}  (no access)") } else { name };
+                                if ui.checkbox(&mut c.on, RichText::new(name).size(11.5).color(col)).changed() {
+                                    toggled = true;
+                                    let mut set = self.enabled.lock().unwrap();
+                                    if c.on { set.insert(c.id.to_string()); } else { set.remove(&c.id.to_string()); }
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let x = ui.add_enabled(
+                                        !running,
+                                        egui::Button::new(RichText::new("x").size(10.5).color(DIM)).frame(false),
+                                    );
+                                    if x.clicked() {
+                                        remove = Some(i);
+                                    }
+                                    if clicks > 0 {
+                                        ui.label(RichText::new(format!("{clicks} clicked")).size(10.0).color(FG));
+                                    }
+                                });
+                            });
+                        }
+                    });
+            });
+        if let Some(i) = remove {
+            self.cfg.chans.remove(i);
+            self.cfg.save();
+        }
+        if toggled {
+            self.cfg.save();
+            if running {
+                let n = self.enabled.lock().unwrap().len();
+                self.push(&format!("armed on {n} channel{}", if n == 1 { "" } else { "s" }));
+            }
+        }
+    }
+
     fn push(&mut self, s: &str) {
         self.logs.push_back(stamp(s));
         while self.logs.len() > 300 {
@@ -178,7 +295,19 @@ impl eframe::App for App {
                     self.status = st;
                     self.status_text = s;
                 }
-                Ev::Clicked => self.clicks += 1,
+                Ev::Chan(id, name, ok) => {
+                    self.chan_rt.entry(id).or_default().1 = Some(ok);
+                    if let Some(c) = self.cfg.chans.iter_mut().find(|c| c.id == id) {
+                        if ok && !name.is_empty() && c.name != name {
+                            c.name = name;
+                            self.cfg.save();
+                        }
+                    }
+                }
+                Ev::Clicked(id) => {
+                    self.clicks += 1;
+                    self.chan_rt.entry(id).or_default().0 += 1;
+                }
             }
         }
         if self.task.is_some() && !self.running() && self.status != Status::Error {
@@ -236,12 +365,6 @@ impl eframe::App for App {
                     }
                 });
                 ui.add_space(6.0);
-                caption(ui, "QUEUE CHANNEL ID(S) / LINKS");
-                ui.add_sized(
-                    [ui.available_width(), 24.0],
-                    TextEdit::singleline(&mut self.cfg.channels).hint_text("123456789012345678, ..."),
-                );
-                ui.add_space(6.0);
                 ui.columns(3, |c| {
                     caption(&mut c[0], "BUTTON TEXT");
                     c[0].add_sized([c[0].available_width(), 24.0], TextEdit::singleline(&mut self.cfg.keywords));
@@ -252,6 +375,8 @@ impl eframe::App for App {
                         .on_hover_text("backup polling, 0 = off. use 1500+ if live events don't come through");
                 });
             });
+            ui.add_space(6.0);
+            self.channels_ui(ui, running);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.cfg.beep, RichText::new("beep").size(11.5));
@@ -299,8 +424,9 @@ impl eframe::App for App {
                 .corner_radius(CornerRadius::same(3))
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
+                    ui.set_min_size(ui.available_size().max(Vec2::new(0.0, 70.0)));
                     egui::ScrollArea::vertical()
+                        .id_salt("log")
                         .auto_shrink([false, false])
                         .stick_to_bottom(true)
                         .show(ui, |ui| {

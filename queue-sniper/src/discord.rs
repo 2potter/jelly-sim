@@ -35,7 +35,10 @@ pub enum Status {
 pub enum Ev {
     Log(String),
     Status(Status, String),
-    Clicked,
+    /// channel id, resolved name (empty if not visible), visible?
+    Chan(u64, String, bool),
+    /// a join button was clicked in this channel
+    Clicked(u64),
 }
 
 #[derive(Clone)]
@@ -57,9 +60,15 @@ impl Ui {
     }
 }
 
+/// Channel IDs (as strings) that are switched on. Shared with the UI so
+/// channels can be toggled while running.
+pub type Enabled = Arc<Mutex<HashSet<String>>>;
+
 pub struct Job {
     pub token: String,
+    /// every channel in the list (on or off), resolved up front
     pub channels: Vec<u64>,
+    pub enabled: Enabled,
     pub keywords: Vec<String>,
     pub delay_ms: u64,
     pub poll_ms: u64,
@@ -81,6 +90,15 @@ struct Shared {
     /// nonces of our own clicks, to report INTERACTION_SUCCESS / FAILURE
     nonces: Mutex<HashSet<String>>,
     subs_ok: AtomicBool,
+}
+
+impl Shared {
+    fn is_on(&self, ch: &str) -> bool {
+        self.watched.contains(ch) && self.job.enabled.lock().unwrap().contains(ch)
+    }
+    fn armed_count(&self) -> usize {
+        self.watched.iter().filter(|c| self.is_on(c)).count()
+    }
 }
 
 enum Stop {
@@ -125,26 +143,37 @@ pub async fn run(job: Job, ui: Ui) {
         }
     }
 
-    // Resolve channels -> guild ids.
+    // Resolve all channels -> guild ids, in parallel.
+    let lookups = job.channels.iter().map(|&id| {
+        let http = &http;
+        async move {
+            let r = http.get(format!("{API}/channels/{id}")).send().await;
+            (id, r)
+        }
+    });
     let mut chans = HashMap::new();
-    for id in &job.channels {
-        match http.get(format!("{API}/channels/{id}")).send().await {
+    for (id, r) in futures_util::future::join_all(lookups).await {
+        match r {
             Ok(r) if r.status().is_success() => {
                 let v: Value = r.json().await.unwrap_or_default();
                 let gid = v["guild_id"].as_str().unwrap_or("").to_string();
                 let name = v["name"].as_str().unwrap_or("?").to_string();
-                ui.log(format!("watching #{name}"));
+                ui.send(Ev::Chan(id, name.clone(), true));
                 chans.insert(id.to_string(), (gid, name));
             }
-            Ok(r) => ui.log(format!("can't see channel {id} ({})", r.status())),
+            Ok(r) => {
+                ui.log(format!("can't see channel {id} ({})", r.status()));
+                ui.send(Ev::Chan(id, String::new(), false));
+            }
             Err(e) => ui.log(format!("channel {id}: {e}")),
         }
     }
     if chans.is_empty() {
-        ui.log("no usable channels. paste the queue channel ID(s).");
+        ui.log("no usable channels. add the queue channel link(s).");
         ui.status(Status::Error, "no channels");
         return;
     }
+    ui.log(format!("found {}/{} channels", chans.len(), job.channels.len()));
 
     let sh = Arc::new(Shared {
         watched: chans.keys().cloned().collect(),
@@ -386,7 +415,7 @@ async fn gateway(sh: &Arc<Shared>) -> Stop {
                                         let _ = tx.send(Message::text(json!({"op":37,"d":{"subscriptions":subs}}).to_string())).await;
                                     }
                                 }
-                                let n = sh.chans.len();
+                                let n = sh.armed_count();
                                 sh.ui.log(format!("gateway ready, armed on {n} channel{}", if n == 1 { "" } else { "s" }));
                                 sh.ui.status(Status::Watching, "watching");
                                 // Queue might already be open: check the latest messages once.
@@ -448,7 +477,7 @@ fn on_message(sh: &Arc<Shared>, d: &str, t0: Instant) {
     // Cheap pre-filter: only fully parse messages from watched channels.
     let Ok(c) = serde_json::from_str::<ChanOnly>(d) else { return };
     let Some(ch) = c.channel_id else { return };
-    if !sh.watched.contains(ch) {
+    if !sh.is_on(ch) {
         return;
     }
     let Ok(v) = serde_json::from_str::<Value>(d) else { return };
@@ -594,7 +623,7 @@ async fn click(
             Ok(r) if r.status().is_success() => {
                 let ms = t0.elapsed().as_millis();
                 sh.ui.log(format!("CLICKED \"{label}\" in #{name} - {ms} ms"));
-                sh.ui.send(Ev::Clicked);
+                sh.ui.send(Ev::Clicked(channel.parse().unwrap_or(0)));
                 if sh.job.beep {
                     beep();
                 }
@@ -623,13 +652,13 @@ async fn click(
 
 /// Fetch the latest messages of every watched channel and run them through the matcher.
 async fn scan(sh: &Arc<Shared>, limit: u8, verbose: bool) {
-    for ch in sh.watched.iter() {
+    let on: Vec<&String> = sh.watched.iter().filter(|c| sh.is_on(c)).collect();
+    let reads = on.into_iter().map(|ch| {
         let t0 = Instant::now();
-        let r = sh
-            .http
-            .get(format!("{API}/channels/{ch}/messages?limit={limit}"))
-            .send()
-            .await;
+        let req = sh.http.get(format!("{API}/channels/{ch}/messages?limit={limit}")).send();
+        async move { (t0, req.await) }
+    });
+    for (t0, r) in futures_util::future::join_all(reads).await {
         match r {
             Ok(r) if r.status().is_success() => {
                 if let Ok(Value::Array(msgs)) = r.json::<Value>().await {
