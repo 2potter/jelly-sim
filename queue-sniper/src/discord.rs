@@ -41,6 +41,8 @@ pub enum Ev {
     Clicked(u64, u32),
     /// we're confirmed in the queue in this channel
     Joined(u64),
+    /// queue is full in this channel: waiting for a free spot (true) or not (false)
+    Waiting(u64, bool),
 }
 
 #[derive(Clone)]
@@ -93,12 +95,18 @@ struct Target {
     tries: u32,
     last_click: Option<Instant>,
     inflight: bool,
+    /// the queue message shows "Queue (N/M)" with N >= M
+    full: bool,
+    /// the bot just told us "queue is full": hold off until the next message update
+    paused: bool,
 }
 
 impl Target {
     fn due(&self, retry_s: u64) -> bool {
         !self.joined
             && !self.inflight
+            && !self.full
+            && !self.paused
             && match self.last_click {
                 None => true,
                 Some(t) => retry_s > 0 && t.elapsed() >= Duration::from_secs(retry_s),
@@ -565,6 +573,18 @@ fn handle_message(sh: &Arc<Shared>, v: &Value, raw: &str, t0: Instant, live: boo
                 drop(last);
                 if reply_means_joined(&s) {
                     mark_joined(sh, |t| t.channel == ch);
+                } else if reply_means_full(&s) {
+                    // Don't click again into a full queue: wait for the next update.
+                    let mut any = false;
+                    for t in sh.targets.lock().unwrap().values_mut() {
+                        if t.channel == ch && !t.joined && !t.paused {
+                            t.paused = true;
+                            any = true;
+                        }
+                    }
+                    if any {
+                        sh.ui.send(Ev::Waiting(ch.parse().unwrap_or(0), true));
+                    }
                 }
             }
         }
@@ -602,10 +622,35 @@ fn handle_message(sh: &Arc<Shared>, v: &Value, raw: &str, t0: Instant, live: boo
             tries: 0,
             last_click: None,
             inflight: false,
+            full: false,
+            paused: false,
         });
         t.custom_id = custom_id;
         t.label = label;
         t.flags = flags;
+
+        // "Queue (20/20)": full -> don't click (each click would only get "queue is full").
+        let waiting_before = t.full || t.paused;
+        let now_full = matches!(queue_count(raw), Some((n, m)) if m > 0 && n >= m);
+        let opened = t.full && !now_full;
+        t.full = now_full;
+        if live {
+            // fresh update from the bot: its earlier "full" reply no longer applies
+            t.paused = false;
+        }
+        if opened {
+            t.last_click = None; // spot just opened: click right now
+        }
+        let waiting_after = t.full || t.paused;
+        if waiting_before != waiting_after && !t.joined && !in_list {
+            let name = sh.chans.get(ch).map(|c| c.1.as_str()).unwrap_or("?");
+            if waiting_after {
+                sh.ui.log(format!("queue full in #{name}, waiting for a free spot"));
+            } else if opened {
+                sh.ui.log(format!("spot opened in #{name}, clicking"));
+            }
+            sh.ui.send(Ev::Waiting(ch.parse().unwrap_or(0), waiting_after));
+        }
         if in_list && !t.joined {
             t.joined = true;
             drop(map);
@@ -669,6 +714,53 @@ fn announce_joined(sh: &Arc<Shared>, ch: &str, how: &str) {
     if sh.job.beep && sh.job.retry_s > 0 {
         beep();
     }
+}
+
+fn reply_means_full(s: &str) -> bool {
+    let l = s.to_lowercase();
+    l.contains("full") || l.contains("try again later")
+}
+
+/// Find "Queue (20/20)" (any case, markdown around it is fine) in the raw message JSON.
+fn queue_count(raw: &str) -> Option<(u32, u32)> {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i + 5 <= b.len() {
+        if b[i..i + 5].eq_ignore_ascii_case(b"queue") {
+            // look for "(N/M)" shortly after the word
+            let end = (i + 5 + 24).min(b.len());
+            let mut j = i + 5;
+            while j < end {
+                if b[j] == b'(' {
+                    if let Some(c) = parse_count(&b[j + 1..]) {
+                        return Some(c);
+                    }
+                }
+                j += 1;
+            }
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Parse "N/M)" at the start of `b`.
+fn parse_count(b: &[u8]) -> Option<(u32, u32)> {
+    let num = |b: &[u8]| -> Option<(u32, usize)> {
+        let n = b.iter().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 || n > 4 {
+            return None;
+        }
+        Some((std::str::from_utf8(&b[..n]).ok()?.parse().ok()?, n))
+    };
+    let (a, la) = num(b)?;
+    if b.get(la) != Some(&b'/') {
+        return None;
+    }
+    let (m, lm) = num(&b[la + 1..])?;
+    (b.get(la + 1 + lm) == Some(&b')')).then_some((a, m))
 }
 
 /// Does an ephemeral bot reply say we're in? Errors / full / cooldown don't count.
@@ -894,7 +986,7 @@ mod tests {
         let mut t = Target {
             guild: String::new(), channel: String::new(), app: String::new(), flags: 0,
             custom_id: String::new(), label: String::new(),
-            joined: false, tries: 0, last_click: None, inflight: false,
+            joined: false, tries: 0, last_click: None, inflight: false, full: false, paused: false,
         };
         assert!(t.due(0) && t.due(3));
         t.last_click = Some(Instant::now());
@@ -941,7 +1033,7 @@ mod tests {
     async fn keeps_trying_until_in_list_then_stops() {
         rustls::crypto::ring::default_provider().install_default().ok();
         let sh = test_shared(3);
-        let full: Vec<&str> = (0..20).map(|_| "111").collect();
+        let full: Vec<&str> = (0..19).map(|_| "111").collect(); // 19/20: room left
         let m = queue_msg(&full);
         let raw = m.to_string();
         // Queue already open on start, we're not in it -> click.
@@ -983,6 +1075,48 @@ mod tests {
         closed["components"] = json!([]);
         handle_message(&sh, &closed, &closed.to_string(), Instant::now(), true);
         assert!(sh.targets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn parses_queue_count() {
+        assert_eq!(queue_count(r#"The queue updates every 10 seconds.\n__**Queue** (20/20)__:\n1."#), Some((20, 20)));
+        assert_eq!(queue_count("queue (7/20)"), Some((7, 20)));
+        assert_eq!(queue_count("Join Queue"), None);
+        assert!(reply_means_full("The queue is full. Try again later."));
+        assert!(!reply_means_joined("The queue is full. Try again later."));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn full_queue_waits_then_clicks_when_spot_opens() {
+        rustls::crypto::ring::default_provider().install_default().ok();
+        let sh = test_shared(3);
+        let twenty: Vec<&str> = (0..20).map(|_| "111").collect();
+        let m = queue_msg(&twenty);
+        // Full on start: no click.
+        handle_message(&sh, &m, &m.to_string(), Instant::now(), false);
+        assert_eq!(sh.targets.lock().unwrap()["777"].tries, 0);
+        // Retry ticker must not click a full queue either.
+        sh.targets.lock().unwrap().get_mut("777").unwrap().last_click = Some(Instant::now() - Duration::from_secs(60));
+        fire_due(&sh);
+        assert_eq!(sh.targets.lock().unwrap()["777"].tries, 0);
+        // Update shows 19/20 -> click immediately.
+        let m2 = queue_msg(&twenty[..19]);
+        handle_message(&sh, &m2, &m2.to_string(), Instant::now(), true);
+        assert_eq!(sh.targets.lock().unwrap()["777"].tries, 1);
+        // Bot says "full" (we lost the race) -> paused, no retry spam.
+        {
+            let mut map = sh.targets.lock().unwrap();
+            let t = map.get_mut("777").unwrap();
+            t.inflight = false;
+            t.last_click = Some(Instant::now() - Duration::from_secs(60));
+        }
+        let reply = json!({"id":"888","channel_id":"900","flags":64,"content":"The queue is full. Try again later."});
+        handle_message(&sh, &reply, &reply.to_string(), Instant::now(), true);
+        fire_due(&sh);
+        assert_eq!(sh.targets.lock().unwrap()["777"].tries, 1);
+        // Next live update still shows a free spot -> one more try.
+        handle_message(&sh, &m2, &m2.to_string(), Instant::now(), true);
+        assert_eq!(sh.targets.lock().unwrap()["777"].tries, 2);
     }
 
     #[tokio::test(flavor = "current_thread")]

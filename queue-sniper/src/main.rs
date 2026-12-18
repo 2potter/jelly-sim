@@ -52,6 +52,7 @@ fn main() -> eframe::Result {
 struct ChanRt {
     tries: u32,
     joined: bool,
+    waiting: bool,
     visible: Option<bool>,
 }
 
@@ -132,16 +133,15 @@ impl App {
         ];
         if mode == "clicked" {
             lines.extend([
+                "queue full in #waitlist-eu, waiting for a free spot",
+                "queue full in #waitlist-na, waiting for a free spot",
+                "spot opened in #waitlist-eu, clicking",
                 "CLICKED \"Join Queue\" in #waitlist-eu - 61 ms",
-                "CLICKED \"Join Queue\" in #waitlist-na - 58 ms",
-                "bot accepted the click",
-                "> The queue is full (20/20).",
-                "not in yet, still clicking #waitlist-na (x10)",
                 "IN QUEUE in #waitlist-eu (you're in the list) - stopped clicking",
             ]);
-            self.clicks = 16;
-            self.chan_rt.insert(1_100_000_000_000_000_000, ChanRt { tries: 3, joined: true, visible: Some(true) });
-            self.chan_rt.insert(1_100_000_000_000_000_001, ChanRt { tries: 13, joined: false, visible: Some(true) });
+            self.clicks = 1;
+            self.chan_rt.insert(1_100_000_000_000_000_000, ChanRt { tries: 1, joined: true, visible: Some(true), ..Default::default() });
+            self.chan_rt.insert(1_100_000_000_000_000_001, ChanRt { tries: 1, waiting: true, visible: Some(true), ..Default::default() });
         }
         for l in lines {
             self.push(l);
@@ -186,6 +186,7 @@ impl App {
         for rt in self.chan_rt.values_mut() {
             rt.tries = 0;
             rt.joined = false;
+            rt.waiting = false;
         }
         self.task = Some(self.rt.spawn(discord::run(job, ui)));
     }
@@ -277,6 +278,8 @@ impl App {
                                     }
                                     if rt.joined {
                                         ui.label(RichText::new("IN QUEUE").size(10.0).strong().color(Color32::WHITE));
+                                    } else if rt.waiting {
+                                        ui.label(RichText::new("full · waiting").size(10.0).color(DIM));
                                     } else if rt.tries > 0 {
                                         ui.label(RichText::new(format!("trying x{}", rt.tries)).size(10.0).color(DIM));
                                     }
@@ -329,6 +332,9 @@ impl eframe::App for App {
                     self.clicks += 1;
                     let rt = self.chan_rt.entry(id).or_default();
                     rt.tries = rt.tries.max(n);
+                }
+                Ev::Waiting(id, w) => {
+                    self.chan_rt.entry(id).or_default().waiting = w;
                 }
                 Ev::Joined(id) => {
                     self.chan_rt.entry(id).or_default().joined = true;

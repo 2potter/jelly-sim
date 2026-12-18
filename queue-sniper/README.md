@@ -26,7 +26,7 @@ When a message or edit in that channel has an enabled button whose label contain
 | Poll ms | Backup: also re-reads the channel every N ms (min 1000). Leave it at 0 unless live events don't come through. |
 | beep / on top | Beeps on click / keeps the window above other windows. |
 
-**Retry until you're in.** If the queue is open when you press START, it clicks right away. If it's full, it keeps clicking every *Retry s* seconds. It stops as soon as you're in, which it detects in two ways: your name appears in the queue list in the bot's message, or the bot replies "joined" / "already in". The row then shows **IN QUEUE** and it beeps. It won't rejoin after your test or after `/leave`. It only re-arms when the Join button disappears (queue closed) and comes back. If you're already in the queue when you press START, it doesn't click.
+**Retry until you're in.** If the queue is open when you press START, it clicks right away. While the queue message shows it full (e.g. `Queue (20/20)`), it doesn't click at all, so you don't get a pile of "The queue is full" messages. The row shows *full · waiting*, and it clicks the instant an update shows a free spot. If the bot still answers "queue is full", it waits for the next update instead of clicking again. If it can't read the count, it falls back to clicking every *Retry s* seconds. It stops as soon as you're in, which it detects in two ways: your name appears in the queue list in the bot's message, or the bot replies "joined" / "already in". The row then shows **IN QUEUE** and it beeps. It won't rejoin after your test or after `/leave`. It only re-arms when the Join button disappears (queue closed) and comes back. If you're already in the queue when you press START, it doesn't click.
 
 ## Why it's fast
 
