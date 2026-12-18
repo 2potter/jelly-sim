@@ -18,7 +18,7 @@ use serde_json::{Value, json, value::RawValue};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 const API: &str = "https://discord.com/api/v9";
-const GATEWAY: &str = "wss://gateway.discord.gg/?v=9&encoding=json&compress=zlib-stream";
+const GATEWAY: &str = "wss://gateway.discord.gg/?v=9&encoding=json";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 const BUILD: u64 = 380_000;
 
@@ -124,6 +124,8 @@ struct Shared {
     /// nonces of our own clicks, to report INTERACTION_SUCCESS / FAILURE
     nonces: Mutex<HashSet<String>>,
     subs_ok: AtomicBool,
+    /// zlib transport compression; switched off for good if inflating ever fails
+    zlib_ok: AtomicBool,
 }
 
 impl Shared {
@@ -223,6 +225,7 @@ pub async fn run(job: Job, ui: Ui) {
         last_reply: Mutex::new(String::new()),
         nonces: Mutex::new(HashSet::new()),
         subs_ok: AtomicBool::new(true),
+        zlib_ok: AtomicBool::new(true),
     });
 
     let mut backoff = 1u64;
@@ -335,21 +338,25 @@ impl Inflater {
         self.out.clear();
         let mut input: &[u8] = &self.buf;
         loop {
-            if self.out.capacity() - self.out.len() < 8192 {
-                self.out.reserve(input.len().max(8192) * 4);
+            if self.out.capacity() - self.out.len() < 64 * 1024 {
+                self.out.reserve(input.len().max(64 * 1024) * 4);
             }
-            let before = self.z.total_in();
+            let (in0, out0) = (self.z.total_in(), self.z.total_out());
             self.z
                 .decompress_vec(input, &mut self.out, FlushDecompress::Sync)
                 .map_err(|e| e.to_string())?;
-            let used = (self.z.total_in() - before) as usize;
+            let used = (self.z.total_in() - in0) as usize;
+            let made = self.z.total_out() - out0;
             input = &input[used..];
-            let full = self.out.len() == self.out.capacity();
-            if input.is_empty() && !full {
+            let room_left = self.out.len() < self.out.capacity();
+            // Done once all input is consumed and the decoder had room to flush everything.
+            if input.is_empty() && room_left {
                 break;
             }
-            if used == 0 && !full {
-                break;
+            // No progress at all even with free space: corrupt / truncated data.
+            if used == 0 && made == 0 && room_left {
+                self.buf.clear();
+                return Err("inflate stalled".into());
             }
         }
         self.buf.clear();
@@ -361,7 +368,9 @@ async fn gateway(sh: &Arc<Shared>) -> Stop {
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(512 << 20))
         .max_frame_size(Some(512 << 20));
-    let ws = match tokio_tungstenite::connect_async_with_config(GATEWAY, Some(cfg), true).await {
+    let zlib_on = sh.zlib_ok.load(Ordering::Relaxed);
+    let url = if zlib_on { format!("{GATEWAY}&compress=zlib-stream") } else { GATEWAY.to_string() };
+    let ws = match tokio_tungstenite::connect_async_with_config(url.as_str(), Some(cfg), true).await {
         Ok((ws, _)) => ws,
         Err(e) => return Stop::Retry(format!("gateway connect failed: {e}")),
     };
@@ -411,10 +420,17 @@ async fn gateway(sh: &Arc<Shared>) -> Stop {
                     Some(Ok(m)) => m,
                 };
                 let text: &str = match &msg {
-                    Message::Binary(b) => match zlib.push(b) {
+                    Message::Binary(b) if zlib_on => match zlib.push(b) {
                         Ok(Some(s)) => s,
                         Ok(None) => continue,
-                        Err(e) => return Stop::Retry(format!("inflate error: {e}")),
+                        Err(e) => {
+                            sh.zlib_ok.store(false, Ordering::Relaxed);
+                            return Stop::Retry(format!("inflate error ({e}), switching compression off"));
+                        }
+                    },
+                    Message::Binary(b) => match std::str::from_utf8(b) {
+                        Ok(s) => s,
+                        Err(_) => continue,
                     },
                     Message::Text(t) => t.as_str(),
                     Message::Close(f) => {
@@ -907,6 +923,7 @@ mod tests {
             last_reply: Mutex::new(String::new()),
             nonces: Mutex::new(HashSet::new()),
             subs_ok: AtomicBool::new(true),
+            zlib_ok: AtomicBool::new(true),
         })
     }
 
@@ -990,6 +1007,38 @@ mod tests {
             let (a, b) = out.split_at(out.len() / 2);
             assert!(inf.push(a).unwrap().is_none());
             assert_eq!(inf.push(b).unwrap().unwrap(), msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod inflate_big {
+    use super::*;
+    #[test]
+    fn big_ready_then_small_events() {
+        use flate2::{Compress, Compression, FlushCompress};
+        let mut c = Compress::new(Compression::default(), true);
+        let mut inf = Inflater::new();
+        let mut big = String::from("{\"op\":0,\"t\":\"READY\",\"d\":{\"x\":\"");
+        let mut seed = 12345u64;
+        while big.len() < 6_000_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            big.push_str(&format!("{:x}guild{}", seed, seed % 97));
+        }
+        big.push_str("\"}}");
+        let msgs = vec![r#"{"op":10}"#.to_string(), big, r#"{"op":11}"#.to_string(), r#"{"op":0,"t":"MESSAGE_CREATE"}"#.to_string()];
+        for m in &msgs {
+            let mut out = Vec::with_capacity(m.len() + 1024);
+            let before = c.total_in();
+            c.compress_vec(m.as_bytes(), &mut out, FlushCompress::Sync).unwrap();
+            assert_eq!((c.total_in() - before) as usize, m.len(), "compressor consumed all input");
+            // websocket messages of up to 64KiB, suffix only on the last one
+            let chunks: Vec<&[u8]> = out.chunks(65536).collect();
+            let n = chunks.len();
+            for (i, ch) in chunks.into_iter().enumerate() {
+                let r = inf.push(ch).unwrap();
+                if i + 1 < n { assert!(r.is_none()); } else { let got = r.unwrap(); assert_eq!(got.len(), m.len(), "len"); assert!(got == m.as_str(), "content"); }
+            }
         }
     }
 }
