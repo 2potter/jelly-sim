@@ -7,6 +7,9 @@ pub struct Chan {
     /// Resolved channel name, cached so the list looks right before START.
     #[serde(default)]
     pub name: String,
+    /// Discord server the channel is in, cached like `name`.
+    #[serde(default)]
+    pub server: String,
     #[serde(default = "yes")]
     pub on: bool,
 }
@@ -109,7 +112,7 @@ impl Config {
         let mut n = 0;
         for id in parse_ids(text) {
             if !self.chans.iter().any(|c| c.id == id) {
-                self.chans.push(Chan { id, name: String::new(), on: true });
+                self.chans.push(Chan { id, name: String::new(), server: String::new(), on: true });
                 n += 1;
             }
         }

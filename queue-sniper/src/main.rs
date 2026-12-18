@@ -134,12 +134,17 @@ impl App {
             return;
         }
         self.cfg.token = "x".repeat(72);
-        for (i, (name, on)) in [("waitlist-eu", true), ("waitlist-na", true), ("waitlist-as", true), ("waitlist-au", false)]
+        for (i, (name, server, on)) in [
+            ("waitlist-eu", "MCTiers | Sword", true),
+            ("waitlist-eu", "MCTiers | Axe", true),
+            ("waitlist-eu", "MCTiers | Netherite Pot", true),
+            ("waitlist-eu", "MCTiers | Crystal", false),
+        ]
             .into_iter()
             .enumerate()
         {
             let id = 1_100_000_000_000_000_000 + i as u64;
-            self.cfg.chans.push(config::Chan { id, name: name.into(), on });
+            self.cfg.chans.push(config::Chan { id, name: name.into(), server: server.into(), on });
             self.chan_rt.insert(id, ChanRt { visible: Some(true), ..Default::default() });
         }
         self.logs.clear();
@@ -156,13 +161,10 @@ impl App {
         }
         if mode.contains("clicked") {
             lines.extend([
-                "queue full in #waitlist-eu, waiting for a free spot",
-                "queue full in #waitlist-na, spamming join until a spot opens",
-                "> The queue is full. Try again later.",
-                "not in yet, still clicking #waitlist-na (x10)",
-                "spot opened in #waitlist-eu, clicking",
-                "CLICKED \"Join Queue\" in #waitlist-eu - 61 ms",
-                "IN QUEUE in #waitlist-eu (you're in the list) - stopped clicking",
+                "queue full in #waitlist-eu · MCTiers | Axe, spamming join until a spot opens",
+                "spot opened in #waitlist-eu · MCTiers | Sword, clicking",
+                "CLICKED \"Join Queue\" in #waitlist-eu · MCTiers | Sword - 61 ms",
+                "IN QUEUE in #waitlist-eu · MCTiers | Sword (you're in the list) - stopped clicking",
             ]);
             self.clicks = 1;
             self.chan_rt.insert(1_100_000_000_000_000_000, ChanRt { tries: 1, joined: true, visible: Some(true), ..Default::default() });
@@ -290,12 +292,20 @@ impl App {
                                 let name = if c.name.is_empty() { c.id.to_string() } else { format!("#{}", c.name) };
                                 let col = if rt.joined { RED } else if !c.on { DIM } else if vis == Some(false) { Color32::from_gray(150) } else { FG };
                                 let name = if vis == Some(false) { format!("{name}  (no access)") } else { name };
-                                let mut on = c.on;
-                                let mut text = RichText::new(name).size(11.5).color(col);
-                                if rt.joined {
-                                    text = text.strong();
+                                // "#waitlist-eu · MCTiers Sword": channel bright, server dim, shortened to fit.
+                                let busy = rt.joined || rt.waiting || rt.tries > 0;
+                                let room = (if busy { 34usize } else { 46 }).saturating_sub(name.chars().count() + 3);
+                                let server = short(&c.server, room);
+                                let mut job = egui::text::LayoutJob::default();
+                                let font = FontId::proportional(11.5);
+                                job.append(&name, 0.0, egui::TextFormat::simple(font.clone(), col));
+                                if !server.is_empty() {
+                                    let scol = if rt.joined { RED.gamma_multiply(0.8) } else { DIM };
+                                    job.append(&format!(" · {server}"), 0.0, egui::TextFormat::simple(FontId::proportional(10.5), scol));
                                 }
-                                if ui.checkbox(&mut on, text).changed() {
+                                let mut on = c.on;
+                                let tip = if c.server.is_empty() { name.clone() } else { format!("{name} in {}", c.server) };
+                                if ui.checkbox(&mut on, job).on_hover_text(tip).changed() {
                                     toggled = Some((c.id, on));
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -394,6 +404,7 @@ impl App {
                     web::SnapChan {
                         id: c.id.to_string(),
                         name: c.name.clone(),
+                        server: c.server.clone(),
                         on: c.on,
                         joined: rt.joined,
                         waiting: rt.waiting,
@@ -515,11 +526,14 @@ impl eframe::App for App {
                     self.status = st;
                     self.status_text = s;
                 }
-                Ev::Chan(id, name, ok) => {
+                Ev::Chan(id, name, server, ok) => {
                     self.chan_rt.entry(id).or_default().visible = Some(ok);
                     if let Some(c) = self.cfg.chans.iter_mut().find(|c| c.id == id) {
-                        if ok && !name.is_empty() && c.name != name {
+                        if ok && !name.is_empty() && (c.name != name || (!server.is_empty() && c.server != server)) {
                             c.name = name;
+                            if !server.is_empty() {
+                                c.server = server;
+                            }
                             self.cfg.save();
                         }
                     }
@@ -758,6 +772,17 @@ fn qr(ui: &mut egui::Ui, text: &str, size: f32) {
                 p.rect_filled(egui::Rect::from_min_size(min, Vec2::splat(m + 0.3)), 0.0, Color32::BLACK);
             }
         }
+    }
+}
+
+/// Shorten `s` to at most `max` characters with an ellipsis.
+fn short(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else if max <= 1 {
+        String::new()
+    } else {
+        format!("{}…", s.chars().take(max - 1).collect::<String>().trim_end())
     }
 }
 

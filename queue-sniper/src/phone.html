@@ -26,7 +26,8 @@
   .row:first-child { border-top:0; }
   .row .nm { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .row.off .nm { color:var(--dim); }
-  .row .tag { font-size:11px; color:var(--dim); letter-spacing:.04em; }
+  .row .tag { font-size:11px; color:var(--dim); letter-spacing:.04em; flex:none; }
+  .row .nm small { display:block; font-size:12px; color:var(--dim); font-weight:400; overflow:hidden; text-overflow:ellipsis; }
   .row.in .nm, .row.in .tag { color:var(--hit); font-weight:700; }
   .sw { width:22px; height:22px; border:1px solid var(--sw); border-radius:3px; display:grid; place-items:center; flex:none; }
   .row:not(.off) .sw::after { content:""; width:12px; height:12px; background:var(--acc); border-radius:1px; }
@@ -86,6 +87,7 @@ function render(s) {
     const sw = document.createElement('span'); sw.className = 'sw';
     const nm = document.createElement('span'); nm.className = 'nm';
     nm.textContent = (c.name ? '#' + c.name : c.id) + (c.no_access ? '  (no access)' : '');
+    if (c.server) { const sv = document.createElement('small'); sv.textContent = c.server; nm.append(sv); }
     const tag = document.createElement('span'); tag.className = 'tag';
     tag.textContent = c.joined ? 'IN QUEUE' : c.waiting ? (s.spam && s.running ? 'full · spam x' + c.tries : 'full · waiting') : c.tries ? 'trying x' + c.tries : '';
     r.append(sw, nm, tag);

@@ -35,8 +35,8 @@ pub enum Status {
 pub enum Ev {
     Log(String),
     Status(Status, String),
-    /// channel id, resolved name (empty if not visible), visible?
-    Chan(u64, String, bool),
+    /// channel id, channel name, server name (both empty if not visible), visible?
+    Chan(u64, String, String, bool),
     /// a join click went through in this channel (channel id, attempt number)
     Clicked(u64, u32),
     /// we're confirmed in the queue in this channel
@@ -218,22 +218,49 @@ pub async fn run(job: Job, ui: Ui) {
             (id, r)
         }
     });
-    let mut chans = HashMap::new();
+    let mut found: Vec<(u64, String, String)> = Vec::new(); // (channel, guild id, name)
     for (id, r) in futures_util::future::join_all(lookups).await {
         match r {
             Ok(r) if r.status().is_success() => {
                 let v: Value = r.json().await.unwrap_or_default();
                 let gid = v["guild_id"].as_str().unwrap_or("").to_string();
                 let name = v["name"].as_str().unwrap_or("?").to_string();
-                ui.send(Ev::Chan(id, name.clone(), true));
-                chans.insert(id.to_string(), (gid, name));
+                found.push((id, gid, name));
             }
             Ok(r) => {
                 ui.log(format!("can't see channel {id} ({})", r.status()));
-                ui.send(Ev::Chan(id, String::new(), false));
+                ui.send(Ev::Chan(id, String::new(), String::new(), false));
             }
             Err(e) => ui.log(format!("channel {id}: {e}")),
         }
+    }
+    // Server names, so the five "#waitlist-eu" channels can be told apart.
+    let mut gids: Vec<&String> = found.iter().map(|f| &f.1).filter(|g| !g.is_empty()).collect();
+    gids.sort();
+    gids.dedup();
+    let guild_reqs = gids.into_iter().map(|gid| {
+        let http = &http;
+        async move {
+            let name = match http.get(format!("{API}/guilds/{gid}")).send().await {
+                Ok(r) if r.status().is_success() => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v["name"].as_str().map(str::to_string))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            (gid.clone(), name)
+        }
+    });
+    let servers: HashMap<String, String> = futures_util::future::join_all(guild_reqs).await.into_iter().collect();
+    let mut chans = HashMap::new();
+    for (id, gid, name) in found {
+        let server = servers.get(&gid).cloned().unwrap_or_default();
+        ui.send(Ev::Chan(id, name.clone(), server.clone(), true));
+        // label used in the log and notifications: "waitlist-eu · MCTiers Sword"
+        let label = if server.is_empty() { name } else { format!("{name} · {server}") };
+        chans.insert(id.to_string(), (gid, label));
     }
     if chans.is_empty() {
         ui.log("no usable channels. add the queue channel link(s).");
@@ -1033,7 +1060,7 @@ mod tests {
             ui: Ui { tx, ctx: eframe::egui::Context::default() },
             http: reqwest::Client::new(),
             watched: ["900".to_string()].into_iter().collect(),
-            chans: [("900".to_string(), ("1".to_string(), "waitlist-eu".to_string()))].into_iter().collect(),
+            chans: [("900".to_string(), ("1".to_string(), "waitlist-eu · Sword".to_string()))].into_iter().collect(),
             session: Mutex::new(Some("sess".into())),
             me: "555".into(),
             targets: Mutex::new(HashMap::new()),

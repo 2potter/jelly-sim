@@ -39,6 +39,7 @@ pub struct Snap {
 pub struct SnapChan {
     pub id: String,
     pub name: String,
+    pub server: String,
     pub on: bool,
     pub joined: bool,
     pub waiting: bool,
