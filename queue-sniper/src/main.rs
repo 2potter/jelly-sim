@@ -216,6 +216,7 @@ impl App {
                     [w, 24.0],
                     TextEdit::singleline(&mut self.add_text).hint_text("paste channel link or id"),
                 );
+                paste_menu(&r);
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let plus = ui.add_sized([bw, 24.0], egui::Button::new(RichText::new("+").size(14.0)));
                 if (enter || plus.clicked()) && !self.add_text.trim().is_empty() {
@@ -377,12 +378,13 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     let bw = 40.0;
                     let w = ui.available_width() - bw - ui.spacing().item_spacing.x;
-                    ui.add_sized(
+                    let r = ui.add_sized(
                         [w, 24.0],
                         TextEdit::singleline(&mut self.cfg.token)
                             .password(!self.show_token)
-                            .hint_text("paste token"),
+                            .hint_text("paste token (ctrl+v or right-click)"),
                     );
+                    paste_menu(&r);
                     let eye = if self.show_token { "hide" } else { "show" };
                     if ui.add_sized([bw, 24.0], egui::Button::new(RichText::new(eye).size(10.0))).clicked() {
                         self.show_token = !self.show_token;
@@ -391,7 +393,8 @@ impl eframe::App for App {
                 ui.add_space(6.0);
                 ui.columns(4, |c| {
                     caption(&mut c[0], "BUTTON");
-                    c[0].add_sized([c[0].available_width(), 24.0], TextEdit::singleline(&mut self.cfg.keywords));
+                    let r = c[0].add_sized([c[0].available_width(), 24.0], TextEdit::singleline(&mut self.cfg.keywords));
+                    paste_menu(&r);
                     caption(&mut c[1], "DELAY MS");
                     c[1].add_sized([c[1].available_width(), 24.0], egui::DragValue::new(&mut self.cfg.delay_ms).range(0..=5000).speed(5));
                     caption(&mut c[2], "POLL MS");
@@ -503,6 +506,17 @@ fn utc_offset_secs() -> i64 {
 #[cfg(not(windows))]
 fn utc_offset_secs() -> i64 {
     0
+}
+
+/// Right-click menu on a text field: Paste / Clear.
+fn paste_menu(r: &egui::Response) {
+    r.context_menu(|ui| {
+        if ui.button("Paste").clicked() {
+            r.request_focus();
+            ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);
+            ui.close();
+        }
+    });
 }
 
 fn caption(ui: &mut egui::Ui, s: &str) {
