@@ -735,9 +735,9 @@ fn announce_joined(sh: &Arc<Shared>, ch: &str, how: &str) {
     let name = sh.chans.get(ch).map(|c| c.1.as_str()).unwrap_or("?");
     sh.ui.log(format!("IN QUEUE in #{name} ({how}) - stopped clicking"));
     sh.ui.send(Ev::Joined(ch.parse().unwrap_or(0)));
-    sh.job.push("Joined the queue", format!("You're in the queue in #{name}"), 5, "white_check_mark");
+    sh.job.push(&format!("{}: joined", crate::brand::B.name), format!("You're in the queue in #{name}"), 5, "white_check_mark");
     if sh.job.beep && sh.job.retry_s > 0.0 {
-        beep();
+        crate::brand::sound();
     }
 }
 
@@ -892,7 +892,7 @@ async fn click(sh: &Arc<Shared>, t: Target, message: String, t0: Instant) {
                     let ms = t0.elapsed().as_millis();
                     sh.ui.log(format!("CLICKED \"{}\" in #{name} - {ms} ms", t.label));
                     if sh.job.beep && sh.job.retry_s <= 0.0 {
-                        beep();
+                        crate::brand::sound();
                     }
                 } else if t.tries % 10 == 0 {
                     sh.ui.log(format!("not in yet, still clicking #{name} (x{})", t.tries));
@@ -955,16 +955,7 @@ async fn scan(sh: &Arc<Shared>, limit: u8, verbose: bool) {
     }
 }
 
-#[cfg(windows)]
-fn beep() {
-    std::thread::spawn(|| unsafe {
-        windows_sys::Win32::System::Diagnostics::Debug::Beep(1400, 90);
-        windows_sys::Win32::System::Diagnostics::Debug::Beep(1900, 120);
-    });
-}
 
-#[cfg(not(windows))]
-fn beep() {}
 
 #[cfg(test)]
 mod tests {

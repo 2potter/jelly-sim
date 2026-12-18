@@ -10,6 +10,20 @@ use tokio::net::{TcpListener, TcpStream};
 
 const PAGE: &str = include_str!("phone.html");
 
+/// The phone page with this build's name and colors.
+fn page() -> &'static str {
+    static P: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let b = &crate::brand::B;
+    let bg = b.bg;
+    P.get_or_init(|| {
+        PAGE.replace("/*THEME*/", b.css)
+            .replace("MCTIERS SNIPER", b.header)
+            .replace("MCTiers Sniper", b.name)
+            .replace("content=\"Sniper\"", &format!("content=\"{}\"", b.name))
+            .replace("#000000", &format!("#{:02x}{:02x}{:02x}", bg.r(), bg.g(), bg.b()))
+    })
+}
+
 #[derive(Serialize, Clone, Default)]
 pub struct Snap {
     pub status: String,
@@ -91,7 +105,7 @@ async fn handle(mut sock: TcpStream, web: &Web) -> std::io::Result<()> {
 
     let (code, ctype, body): (&str, &str, String) = match (method, path, authed) {
         (_, _, false) => ("403 Forbidden", "text/plain", "wrong or old link: scan the QR code in the sniper again".into()),
-        ("GET", "/", true) => ("200 OK", "text/html; charset=utf-8", PAGE.to_string()),
+        ("GET", "/", true) => ("200 OK", "text/html; charset=utf-8", page().to_string()),
         ("GET", "/api/state", true) => {
             let s = web.snap.lock().unwrap().clone();
             ("200 OK", "application/json", serde_json::to_string(&s).unwrap_or_default())

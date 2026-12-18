@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod brand;
 mod config;
 mod discord;
 mod notify;
@@ -19,12 +20,13 @@ use eframe::egui::{
 const W: f32 = 320.0;
 const H: f32 = 520.0;
 
-const BG: Color32 = Color32::from_rgb(0, 0, 0);
-const FIELD: Color32 = Color32::from_rgb(14, 14, 14);
-const LINE: Color32 = Color32::from_rgb(42, 42, 42);
-const DIM: Color32 = Color32::from_rgb(120, 120, 120);
-const FG: Color32 = Color32::from_rgb(235, 235, 235);
-const RED: Color32 = Color32::from_rgb(255, 59, 59);
+use brand::B;
+const BG: Color32 = B.bg;
+const FIELD: Color32 = B.field;
+const LINE: Color32 = B.line;
+const DIM: Color32 = B.dim;
+const FG: Color32 = B.fg;
+const RED: Color32 = B.hit;
 
 fn main() -> eframe::Result {
     #[allow(deprecated)]
@@ -33,7 +35,7 @@ fn main() -> eframe::Result {
     let cfg = Config::load();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("MCTiers Sniper")
+            .with_title(B.name)
             .with_inner_size([W, H])
             .with_min_inner_size([W, 420.0])
             .with_max_inner_size([520.0, 900.0])
@@ -42,7 +44,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "MCTiers Sniper",
+        B.name,
         opts,
         Box::new(move |cc| {
             style(&cc.egui_ctx);
@@ -95,7 +97,7 @@ impl App {
         let (tx, rx) = channel();
         let (cmd_tx, cmd_rx) = channel();
         let mut logs = VecDeque::new();
-        logs.push_back(stamp("ready. paste token + queue channel id, hit START."));
+        logs.push_back(stamp("ready. paste token + add queue channels, hit START."));
         #[allow(unused_mut)]
         let mut app = Self {
             cfg,
@@ -462,7 +464,7 @@ impl App {
             let ui_tx = discord::Ui { tx: self.tx.clone(), ctx: ctx.clone() };
             self.push("sending test notification...");
             self.rt.spawn(async move {
-                let r = notify::send(&topic, "MCTiers Sniper", "Test: notifications work.", 4, "bell").await;
+                let r = notify::send(&topic, B.name, "Test: notifications work.", 4, "bell").await;
                 let _ = ui_tx.tx.send(Ev::Log(match r {
                     Ok(()) => "test sent. check your phone.".into(),
                     Err(e) => format!("test failed: {e}"),
@@ -554,7 +556,7 @@ impl eframe::App for App {
 
             // ---- header
             ui.horizontal(|ui| {
-                ui.label(RichText::new("MCTIERS SNIPER").strong().size(13.0).color(FG));
+                ui.label(RichText::new(B.header).strong().size(13.0).color(FG));
                 let label = if self.phone_page { "< back" } else { "phone" };
                 let b = egui::Button::new(RichText::new(label).size(10.0)).min_size(Vec2::new(0.0, 18.0));
                 if ui.add(b).clicked() {
@@ -564,7 +566,7 @@ impl eframe::App for App {
                     let (dot, txt) = match self.status {
                         Status::Off => (Color32::from_gray(70), DIM),
                         Status::Connecting => (Color32::from_gray(150), DIM),
-                        Status::Watching => (Color32::WHITE, FG),
+                        Status::Watching => (B.accent, FG),
                         Status::Error => (Color32::from_gray(70), FG),
                     };
                     let label = if self.status == Status::Error {
@@ -626,7 +628,7 @@ impl eframe::App for App {
             self.channels_ui(ui, running);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.cfg.beep, RichText::new("beep").size(11.5));
+                ui.checkbox(&mut self.cfg.beep, RichText::new(B.sound_label).size(11.5));
                 ui.add_enabled_ui(!running, |ui| {
                     ui.checkbox(&mut self.cfg.spam_full, RichText::new("spam").size(11.5))
                         .on_hover_text("keep clicking while the queue shows full, every RETRY S seconds.\nfaster than waiting for the 10 s queue refresh, but the bot replies \"queue is full\" each time");
@@ -649,11 +651,11 @@ impl eframe::App for App {
             let (text, fill, fg) = if running {
                 ("STOP", BG, FG)
             } else {
-                ("START", Color32::WHITE, Color32::BLACK)
+                ("START", B.accent, B.on_accent)
             };
             let btn = egui::Button::new(RichText::new(text).strong().size(13.0).color(fg))
                 .fill(fill)
-                .stroke(Stroke::new(1.0, Color32::WHITE))
+                .stroke(Stroke::new(1.0, B.accent))
                 .corner_radius(CornerRadius::same(3));
             if ui.add_sized([ui.available_width(), 32.0], btn).clicked() {
                 if running { self.stop() } else { self.start(&ctx) }
@@ -682,7 +684,7 @@ impl eframe::App for App {
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for l in &self.logs {
-                                let c = if l.contains("IN QUEUE") { RED } else if l.contains("CLICKED") { Color32::WHITE } else { Color32::from_gray(165) };
+                                let c = if l.contains("IN QUEUE") { RED } else if l.contains("CLICKED") { B.bright } else { B.log };
                                 ui.label(RichText::new(l).monospace().size(10.5).color(c));
                             }
                         });
@@ -786,8 +788,8 @@ fn style(ctx: &egui::Context) {
         v.faint_bg_color = FIELD;
         v.override_text_color = None;
         v.weak_text_color = Some(Color32::from_gray(85));
-        v.selection.bg_fill = Color32::from_gray(70);
-        v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        v.selection.bg_fill = B.selection;
+        v.selection.stroke = Stroke::new(1.0, B.accent);
         v.text_edit_bg_color = Some(FIELD);
 
         let r = CornerRadius::same(3);
@@ -796,10 +798,10 @@ fn style(ctx: &egui::Context) {
         w.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
         w.noninteractive.fg_stroke = Stroke::new(1.0, FG);
         for (st, bg, line, fg) in [
-            (&mut w.inactive, FIELD, LINE, Color32::from_gray(200)),
-            (&mut w.hovered, Color32::from_gray(24), Color32::from_gray(150), Color32::WHITE),
-            (&mut w.active, Color32::from_gray(40), Color32::WHITE, Color32::WHITE),
-            (&mut w.open, Color32::from_gray(24), Color32::from_gray(150), Color32::WHITE),
+            (&mut w.inactive, FIELD, LINE, FG.gamma_multiply(0.85)),
+            (&mut w.hovered, B.hover_bg, B.hover_line, FG),
+            (&mut w.active, B.active_bg, B.accent, FG),
+            (&mut w.open, B.hover_bg, B.hover_line, FG),
         ] {
             st.bg_fill = bg;
             st.weak_bg_fill = bg;
@@ -827,8 +829,9 @@ fn icon() -> egui::IconData {
             let i = (y * n + x) * 4;
             let on = ring || cross || dot;
             let bg = d < 15.5;
-            let px = if on { 255 } else { 0 };
-            rgba[i..i + 4].copy_from_slice(&[px, px, px, if on || bg { 255 } else { 0 }]);
+            let (fg, bgc) = B.icon;
+            let c = if on { fg } else { bgc };
+            rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], if on || bg { 255 } else { 0 }]);
         }
     }
     egui::IconData { rgba, width: n as u32, height: n as u32 }

@@ -8,6 +8,14 @@ A small black-and-white Windows app that watches any number of MCTiers queue cha
 
 > ⚠️ This logs in with your Discord account token (it's a self-bot). That's against Discord's ToS, and MCTiers can blacklist you for queue sniping. Use it at your own risk. Your token stays on your PC in `%APPDATA%\MCTiersSniper\config.json` and is only ever sent to discord.com.
 
+## Kraken Sniper (second version)
+
+[`dist/KrakenSniper.exe`](dist/KrakenSniper.exe) is the same sniper with a dark blue / light blue look and a **meow** instead of the beep when it joins. It keeps its own settings (`%APPDATA%\KrakenSniper`), so it can run next to MCTiers Sniper on the same PC.
+
+![Kraken Sniper](dist/kraken.png)
+
+Build it with `cargo build --release --features kraken`.
+
 ## Use
 
 1. **Token**: get it from Discord in a browser: press F12, open the Network tab, click any channel, open any request to `discord.com/api`, and copy the `Authorization` header.

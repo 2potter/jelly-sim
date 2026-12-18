@@ -18,7 +18,7 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time", "
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_System_Diagnostics_Debug"] }
+windows-sys = { version = "0.101.0", features = ["Win32_System_Diagnostics_Debug", "Win32_Media_Audio"] }
 
 [profile.release]
 opt-level = 3
@@ -30,3 +30,5 @@ panic = "abort"
 [features]
 # Screenshot-only demo states. Not enabled in release builds.
 demo = []
+# Kraken Sniper build: dark blue / light blue theme, meow sound.
+kraken = []

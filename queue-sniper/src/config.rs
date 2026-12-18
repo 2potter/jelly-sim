@@ -68,7 +68,7 @@ impl Default for Config {
 }
 
 fn path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("MCTiersSniper").join("config.json"))
+    dirs::config_dir().map(|d| d.join(crate::brand::B.cfg_dir).join("config.json"))
 }
 
 impl Config {
@@ -85,7 +85,7 @@ impl Config {
             c.web_key = crate::notify::random_id(16);
         }
         if c.ntfy_topic.is_empty() {
-            c.ntfy_topic = format!("mcts-{}", crate::notify::random_id(14));
+            c.ntfy_topic = format!("{}{}", crate::brand::B.topic_prefix, crate::notify::random_id(14));
         }
         if c.web_port == 0 {
             c.web_port = 7777;
