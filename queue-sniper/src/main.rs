@@ -148,14 +148,22 @@ impl App {
             self.chan_rt.insert(id, ChanRt { visible: Some(true), ..Default::default() });
         }
         self.logs.clear();
-        self.task = Some(self.rt.spawn(std::future::pending::<()>()));
-        self.status = Status::Watching;
-        self.status_text = "watching".into();
+        if !mode.contains("stopped") {
+            self.task = Some(self.rt.spawn(std::future::pending::<()>()));
+            self.status = Status::Watching;
+            self.status_text = "watching".into();
+        }
         let mut lines = vec![
             "logged in as steve",
             "found 4/4 channels",
             "gateway ready, armed on 3 channels",
         ];
+        if mode.contains("many") {
+            for (i, server) in ["MCTiers | Mace", "MCTiers | SMP", "MCTiers | UHC", "MCTiers | Diamond Pot"].iter().enumerate() {
+                let id = 1_100_000_000_000_000_010 + i as u64;
+                self.cfg.chans.push(config::Chan { id, name: "waitlist-eu".into(), server: (*server).into(), on: true });
+            }
+        }
         if mode.contains("phone") {
             self.phone_page = true;
         }
@@ -278,6 +286,13 @@ impl App {
                     );
                     return;
                 }
+                // Scroll bar in its own lane on the right, never on top of the "x" buttons.
+                ui.spacing_mut().scroll = egui::style::ScrollStyle {
+                    bar_width: 5.0,
+                    bar_inner_margin: 6.0,
+                    dormant_handle_opacity: 0.5,
+                    ..egui::style::ScrollStyle::solid()
+                };
                 egui::ScrollArea::vertical()
                     .id_salt("chan_list")
                     .max_height(row_h * 4.0)
