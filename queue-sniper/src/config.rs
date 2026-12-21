@@ -46,6 +46,8 @@ pub struct Config {
     /// push notification to the phone (ntfy) when joined
     pub push: bool,
     pub ntfy_topic: String,
+    /// Christmas lights + snow
+    pub xmas: bool,
 }
 
 impl Default for Config {
@@ -66,6 +68,7 @@ impl Default for Config {
             web_key: String::new(),
             push: false,
             ntfy_topic: String::new(),
+            xmas: true,
         }
     }
 }

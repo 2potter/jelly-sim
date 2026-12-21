@@ -5,6 +5,7 @@ mod config;
 mod discord;
 mod notify;
 mod web;
+mod xmas;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -85,6 +86,7 @@ struct App {
     cmd_tx: Sender<web::Cmd>,
     cmd_rx: Receiver<web::Cmd>,
     web_url: String,
+    xmas: xmas::Xmas,
 }
 
 impl App {
@@ -119,6 +121,7 @@ impl App {
             cmd_tx,
             cmd_rx,
             web_url: String::new(),
+            xmas: xmas::Xmas::new(),
         };
         #[cfg(feature = "demo")]
         app.demo();
@@ -410,6 +413,7 @@ impl App {
             running: self.running(),
             clicks: self.clicks,
             spam: self.cfg.spam_full,
+            xmas: self.cfg.xmas,
             chans: self
                 .cfg
                 .chans
@@ -580,16 +584,29 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let running = self.running();
 
-        egui::Frame::new().fill(BG).inner_margin(Margin::same(12)).show(ui, |ui| {
+        let full = ui.max_rect();
+        let margin = if self.cfg.xmas { xmas::MARGIN } else { 12 };
+        egui::Frame::new().fill(BG).inner_margin(Margin::same(margin)).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
 
             // ---- header
             ui.horizontal(|ui| {
-                ui.label(RichText::new(B.header).strong().size(13.0).color(FG));
+                let title = ui.label(RichText::new(B.header).strong().size(13.0).color(FG));
+                if self.cfg.xmas {
+                    xmas::hat(ui.painter(), title.rect);
+                }
                 let label = if self.phone_page { "< back" } else { "phone" };
                 let b = egui::Button::new(RichText::new(label).size(10.0)).min_size(Vec2::new(0.0, 18.0));
                 if ui.add(b).clicked() {
                     self.phone_page = !self.phone_page;
+                }
+                let snow = ui
+                    .add(egui::Button::new("").min_size(Vec2::new(20.0, 18.0)))
+                    .on_hover_text("christmas lights + snow on/off");
+                xmas::snowflake(ui.painter(), snow.rect, if self.cfg.xmas { Color32::from_rgb(190, 225, 255) } else { DIM });
+                if snow.clicked() {
+                    self.cfg.xmas = !self.cfg.xmas;
+                    self.cfg.save();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (dot, txt) = match self.status {
@@ -719,6 +736,9 @@ impl eframe::App for App {
                         });
                 });
         });
+        if self.cfg.xmas {
+            self.xmas.paint(&ctx, full);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

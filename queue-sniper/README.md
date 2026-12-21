@@ -46,6 +46,12 @@ Press **phone** at the top of the app.
 
 A channel you've joined turns **red** in the list on the PC and on the phone.
 
+## Christmas mode
+
+Twinkling lights on a green cable around the window edges, softly falling snow and a Santa hat on the title. The phone page gets the lights and snow too. Click the **snowflake** button next to *phone* to turn it on or off. It animates at 30 fps, or 15 fps while another window such as Minecraft has focus; when it's off the app only redraws when something changes.
+
+![Christmas mode](dist/xmas.png)
+
 ## Why it's fast
 
 - Written in Rust with a native egui window. It uses almost no CPU while idle because it only redraws when something happens.

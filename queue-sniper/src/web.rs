@@ -31,6 +31,7 @@ pub struct Snap {
     pub running: bool,
     pub clicks: u32,
     pub spam: bool,
+    pub xmas: bool,
     pub chans: Vec<SnapChan>,
     pub logs: Vec<String>,
 }
